@@ -52,11 +52,11 @@ pub struct Place {
     pub rel: str
     /// True for the open note. Checkboxes in an embedded note do not change it.
     pub live: bool
-    /// The notes from the open note to this one. It stops a recursive embed.
+    /// The notes from the open note to this one: the `chain` of `bm.vault.load_embed`.
     pub trail: Vec<str>
 }
 
-pub fn Place.on(p: Place, bg: ui.Color) -> Place { Place { look: p.look, bg, rel: p.rel.clone(), live: p.live, trail: p.trail.clone() } }
+pub fn Place.on(p: Place, bg: ui.Color) -> Place { Place { look: p.look.clone(), bg, rel: p.rel.clone(), live: p.live, trail: p.trail.clone() } }
 
 /// Flattens nested inline styles into bits.
 pub fn collect_bits(s: Shell, p: Place, inlines: Vec<bm.doc.Inline>, ink: Ink, act: Option<Msg>, mut out: Vec<Bit>) {
@@ -248,7 +248,7 @@ priv fn draw_line(s: Shell, mut v: ui.View<Msg>, p: Place, ix: u64, line: FlowLi
     let room = if width > line.w { width - line.w } else { 0.0 }
     let left = match spec.align { .Center => room / 2.0, .Right => room, .Left | .None => 0.0 }
     v.row_ix(ix, ui.Box { w: .Fixed(width), h: .Fixed(line.h), align: .Center, pad: ui.Insets { left } }) { mut v =>
-        let k = p.look
+        let k: view Look = p.look
         // `ui` has no strikethrough and no underline, so draw them below the glyphs.
         let x = left
         for piece in line.pieces {
@@ -305,7 +305,7 @@ priv fn ink_color(ink: Ink, k: Look, base: ui.Color) -> ui.Color {
 }
 
 priv fn piece_style(ink: Ink, p: Place, spec: TextSpec) -> ui.Style {
-    let k = p.look
+    let k: view Look = p.look
     let pad = badge_pad(ink.tone)
     ui.Style {
         color: .Some(ink_color(ink, k, spec.color))

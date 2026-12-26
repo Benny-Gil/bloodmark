@@ -7,13 +7,29 @@ priv const MOST_EMBEDS: u64 = 64
 /// The preview scales a diagram down when the pane is narrower.
 priv const DIAGRAM_WIDTH: f32 = 720.0
 
+/// `bm.vault.EmbedLoad` without the text. `Prepared.notes` holds the parsed note.
+pub enum EmbedSpot {
+    Note { rel: str, chain: Vec<str> }
+    Attachment(str)
+    Missing
+    Cycle(str)
+    TooDeep
+    Unreadable(str)
+    /// The page already shows `MOST_EMBEDS` notes.
+    TooMany
+}
+
 pub struct Prepared {
     pub mermaid: Map<str, bm.diagram.MermaidRender> = Map.new()
     pub code: Map<str, Vec<bm.diagram.HighlightedLine>> = Map.new()
     pub math: Map<str, bm.diagram.MathRender> = Map.new()
     pub links: Map<str, Option<str>> = Map.new()
+    /// What each embed shows. The key is `embed_key`, because the same target can be a
+    /// cycle in one place and a note in another.
+    pub embeds: Map<str, EmbedSpot> = Map.new()
     /// Parsed embedded notes by relative path. `.None` means that the file is not readable.
-    pub embeds: Map<str, Option<bm.doc.Doc>> = Map.new()
+    pub notes: Map<str, Option<bm.doc.Doc>> = Map.new()
+    priv shown: u64 = 0
     priv dark: bool = true
     priv rel: str = ""
 }
@@ -21,11 +37,15 @@ pub struct Prepared {
 pub fn code_key(lang: str, code: str) -> str { "$lang\n$code" }
 pub fn math_key(tex: str, display: bool) -> str { if display { "D$tex" } else { "I$tex" } }
 pub fn link_key(from: str, target: str) -> str { "$from\n$target" }
+/// `chain` holds the open notes and ends with the note that has the embed.
+pub fn embed_key(chain: Vec<str>, target: str) -> str { "${std.text.join(chain, "\n")}\n\n$target" }
 
 /// Drops everything that came from another file.
 pub fn Prepared.forget_notes(mut p: Prepared) {
     p.links = Map.new()
     p.embeds = Map.new()
+    p.notes = Map.new()
+    p.shown = 0
 }
 
 pub fn Prepared.gather(mut p: Prepared, doc: bm.doc.Doc, vault: bm.vault.Vault, rel: str, dark: bool) needs { std.sys.Fs } {
@@ -34,12 +54,14 @@ pub fn Prepared.gather(mut p: Prepared, doc: bm.doc.Doc, vault: bm.vault.Vault, 
         p.code = Map.new()
         p.math = Map.new()
         p.dark = dark
+        // Only a new load of the embedded notes prepares their blocks again.
+        p.forget_notes()
     }
-    if p.rel != rel || p.links.len() > MOST {
+    if p.rel != rel || p.links.len() > MOST || p.embeds.len() > MOST {
         p.forget_notes()
         p.rel = rel.clone()
     }
-    gather_blocks(mut p, doc.blocks, vault, rel)
+    gather_blocks(mut p, doc.blocks, vault, [rel.clone()])
 }
 
 pub fn Prepared.link(p: Prepared, from: str, target: str) -> Option<str> {
@@ -48,20 +70,20 @@ pub fn Prepared.link(p: Prepared, from: str, target: str) -> Option<str> {
 
 priv fn Prepared.theme(p: Prepared) -> bm.diagram.DiagramTheme { if p.dark { .Dark } else { .Light } }
 
-priv fn gather_blocks(mut p: Prepared, blocks: Vec<bm.doc.Block>, vault: bm.vault.Vault, rel: str) needs { std.sys.Fs } {
+priv fn gather_blocks(mut p: Prepared, blocks: Vec<bm.doc.Block>, vault: bm.vault.Vault, chain: Vec<str>) needs { std.sys.Fs } {
     for b in blocks {
         match b.kind {
-            .Heading { inlines, .. } | .Paragraph(inlines) => gather_inlines(mut p, inlines, vault, rel)
-            .Quote(body) => gather_blocks(mut p, body, vault, rel)
+            .Heading { inlines, .. } | .Paragraph(inlines) => gather_inlines(mut p, inlines, vault, chain)
+            .Quote(body) => gather_blocks(mut p, body, vault, chain)
             .Callout(c) => {
-                gather_inlines(mut p, c.title, vault, rel)
-                gather_blocks(mut p, c.body, vault, rel)
+                gather_inlines(mut p, c.title, vault, chain)
+                gather_blocks(mut p, c.body, vault, chain)
             }
-            .List(list) => for item in list.items { gather_blocks(mut p, item.blocks, vault, rel) }
+            .List(list) => for item in list.items { gather_blocks(mut p, item.blocks, vault, chain) }
             .Table(t) => {
-                for cell in t.headers { gather_inlines(mut p, cell.inlines, vault, rel) }
+                for cell in t.headers { gather_inlines(mut p, cell.inlines, vault, chain) }
                 for row in t.rows {
-                    for cell in row { gather_inlines(mut p, cell.inlines, vault, rel) }
+                    for cell in row { gather_inlines(mut p, cell.inlines, vault, chain) }
                 }
             }
             .CodeBlock { lang, code } => {
@@ -78,20 +100,20 @@ priv fn gather_blocks(mut p: Prepared, blocks: Vec<bm.doc.Block>, vault: bm.vaul
                 }
             }
             .MathBlock(tex) => gather_math(mut p, tex, true)
-            .EmbedBlock(link) => gather_embed(mut p, link, vault, rel)
+            .EmbedBlock(link) => gather_embed(mut p, link, vault, chain)
             .Rule => {}
         }
     }
 }
 
-priv fn gather_inlines(mut p: Prepared, inlines: Vec<bm.doc.Inline>, vault: bm.vault.Vault, rel: str) needs { std.sys.Fs } {
+priv fn gather_inlines(mut p: Prepared, inlines: Vec<bm.doc.Inline>, vault: bm.vault.Vault, chain: Vec<str>) needs { std.sys.Fs } {
     for x in inlines {
         match x.kind {
-            .Em(kids) | .Strong(kids) | .Del(kids) | .Highlight(kids) => gather_inlines(mut p, kids, vault, rel)
-            .Link { children, .. } => gather_inlines(mut p, children, vault, rel)
+            .Em(kids) | .Strong(kids) | .Del(kids) | .Highlight(kids) => gather_inlines(mut p, kids, vault, chain)
+            .Link { children, .. } => gather_inlines(mut p, children, vault, chain)
             .InlineMath(tex) => gather_math(mut p, tex, false)
-            .WikiLink(link) => gather_link(mut p, link, vault, rel)
-            .Embed(link) => gather_embed(mut p, link, vault, rel)
+            .WikiLink(link) => gather_link(mut p, link, vault, chain)
+            .Embed(link) => gather_embed(mut p, link, vault, chain)
             .Text(_) | .Code(_) | .Tag(_) | .Image { .. } | .Break { .. } => {}
         }
     }
@@ -104,23 +126,43 @@ priv fn gather_math(mut p: Prepared, tex: str, display: bool) {
     p.math.insert(key, move drawn)
 }
 
-priv fn gather_link(mut p: Prepared, link: bm.doc.LinkTarget, vault: bm.vault.Vault, rel: str) {
+priv fn gather_link(mut p: Prepared, link: bm.doc.LinkTarget, vault: bm.vault.Vault, chain: Vec<str>) {
+    let rel: view str = chain[chain.len() - 1]
     let key = link_key(rel, link.target)
     if p.links.contains(key) { return }
     p.links.insert(key, bm.vault.resolve_wikilink(vault, rel, link.target))
 }
 
-priv fn gather_embed(mut p: Prepared, link: bm.doc.LinkTarget, vault: bm.vault.Vault, rel: str) needs { std.sys.Fs } {
-    gather_link(mut p, link, vault, rel)
-    let .Some(found) = p.link(rel, link.target) else { return }
-    if !is_note_path(found) || p.embeds.contains(found) || p.embeds.len() >= MOST_EMBEDS { return }
-    let loaded: Option<str> = try bm.vault.load_note(std.path.join(vault.root, found))
-    let .Some(text) = loaded else {
-        p.embeds.insert(found, .None)
+priv fn gather_embed(mut p: Prepared, link: bm.doc.LinkTarget, vault: bm.vault.Vault, chain: Vec<str>) needs { std.sys.Fs } {
+    gather_link(mut p, link, vault, chain)
+    let key = embed_key(chain, link.target)
+    if p.embeds.contains(key) { return }
+    let from = chain[chain.len() - 1].clone()
+    if link.target.is_empty() {
+        // `![[#Heading]]` names the note that holds it.
+        p.embeds.insert(key, .Cycle(from))
         return
     }
-    let doc = bm.doc.parse(text)
-    // Insert the note before its own embeds, so a cycle stops here.
-    p.embeds.insert(found.clone(), .Some(doc.clone()))
-    gather_blocks(mut p, doc.blocks, vault, found)
+    match bm.vault.load_embed(vault, from, link.target, chain, bm.vault.MAX_EMBED_DEPTH) {
+        .Note { rel, content, chain: open } => {
+            if p.shown >= MOST_EMBEDS {
+                p.embeds.insert(key, .TooMany)
+                return
+            }
+            p.shown += 1
+            p.embeds.insert(key, .Note { rel: rel.clone(), chain: open.clone() })
+            let doc = bm.doc.parse(content)
+            p.notes.insert(rel.clone(), .Some(doc.clone()))
+            gather_blocks(mut p, doc.blocks, vault, open)
+        }
+        .Unreadable(rel) => {
+            // The poll watches each path in `notes`, so a repaired file appears.
+            p.notes.insert(rel.clone(), .None)
+            p.embeds.insert(key, .Unreadable(rel.clone()))
+        }
+        .Attachment(rel) => p.embeds.insert(key, .Attachment(rel.clone()))
+        .Cycle(rel) => p.embeds.insert(key, .Cycle(rel.clone()))
+        .Missing => p.embeds.insert(key, .Missing)
+        .TooDeep => p.embeds.insert(key, .TooDeep)
+    }
 }

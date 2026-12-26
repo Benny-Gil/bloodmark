@@ -205,7 +205,8 @@ priv fn has_skipped_segment(segments: Vec<str>) -> bool {
 /// `.git`, `.obsidian`, `.blood` and `.DS_Store` are hidden names.
 priv fn is_skipped_name(name: str) -> bool { name.starts_with(".") || name == "node_modules" }
 
-priv fn is_note_path(rel: str) -> bool { note_extension_len(rel) > 0 }
+/// True for a `.md` or `.markdown` path in any case.
+pub fn is_note_path(rel: str) -> bool { note_extension_len(rel) > 0 }
 
 /// The length of `.md` or `.markdown` at the end of the path, or 0.
 priv fn note_extension_len(rel: str) -> u64 {
@@ -215,7 +216,8 @@ priv fn note_extension_len(rel: str) -> u64 {
 
 priv fn without_note_extension(rel: str) -> str { rel[..rel.len() - note_extension_len(rel)].clone() }
 
-priv fn display_name(rel: str) -> str {
+/// The file name without a note extension, as in `VaultEntry.name`.
+pub fn display_name(rel: str) -> str {
     let parts = rel.split("/")
     without_note_extension(parts[parts.len() - 1])
 }

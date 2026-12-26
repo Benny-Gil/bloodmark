@@ -244,9 +244,18 @@ test "+ New creates a note and refuses a path outside the vault" {
         assert r.s.vault.entries.any({ e => e.rel == "ideas/First.md" })
         r.type_text("go")
         assert r.text() == "# First\n\ngo"
-        assert new_note_path("../out") is .None && new_note_path("/etc/x") is .None
-        assert new_note_path("a//b") is .None && new_note_path(".hidden") is .None && new_note_path("  ") is .None
-        assert new_note_path(" Plan.md ") == .Some("Plan.md")
+        for (name, reason) in [("../out", "`..`"), ("/etc/x", "absolute"), ("a//b", "empty segment"), (".hidden", "hidden"), ("  ", "path is empty")] {
+            send(mut r, .StartNew)
+            send(mut r, .NameNew(name.clone()))
+            send(mut r, .CreateNew)
+            // The field stays open, so the user can correct the name.
+            assert r.s.status.contains(reason) && r.s.naming == .Some(name.clone())
+            assert r.s.note.rel == "ideas/First.md" && r.shows(new_field_id())
+        }
+        send(mut r, .NameNew(" Plan.markdown "))
+        send(mut r, .CreateNew)
+        assert r.s.note.rel == "Plan.markdown" && r.text() == "# Plan\n\n"
+        assert !std.sys.Fs.exists("/out.md")?
         send(mut r, .NameNew("other"))
         send(mut r, .CreateNew)
         assert std.sys.Fs.read_text("/v/other.md")? == "# Other\n\nbody"
@@ -514,19 +523,65 @@ test "links open notes and web pages" {
     }
 }
 
-test "embeds stop at a cycle" {
+test "the preview shows each embed result" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v/deep")?
+        write("/v/pic.png", "png")?
+        std.sys.Fs.write("/v/bad.md", [255, 254])?
+        write("/v/loop.md", "![[welcome]]")?
+        for i in 1..=6 { write("/v/n$i.md", "![[n${i + 1}]]")? }
+        write("/v/n7.md", "end")?
+        let r = open_rig("![[loop]]\n\n![[n1]]\n\n![[pic.png]]\n\n![[nope]]\n\n![[bad]]\n\n![[other]]\n\n![[other]]\n")?
+        r.w = ui.Scene.open<Msg>(4096, W, 3000.0)
+        r.frame()
+        assert r.s.ready.embeds.get_view(embed_key(["welcome.md", "loop.md"], "welcome")) is .Some(.Cycle("welcome.md"))
+        assert r.shows(block(r.s, 0).child("embed").child("body").index(0).child("file"))
+        let level = block(r.s, 1)
+        for _ in 0..bm.vault.MAX_EMBED_DEPTH { level = level.child("embed").child("body").index(0) }
+        assert r.shows(level.child("file"))
+        let open: Vec<str> = ["welcome.md", "n1.md", "n2.md", "n3.md", "n4.md", "n5.md"]
+        assert r.s.ready.embeds.get_view(embed_key(open, "n6")) is .Some(.TooDeep)
+        let top: Vec<str> = ["welcome.md"]
+        assert r.s.ready.embeds.get_view(embed_key(top, "pic.png")) is .Some(.Attachment(_))
+        assert r.s.ready.embeds.get_view(embed_key(top, "nope")) is .Some(.Missing)
+        assert r.s.ready.embeds.get_view(embed_key(top, "bad")) is .Some(.Unreadable(_))
+        for i in 2..5 { assert r.shows(block(r.s, i).child("file")) }
+        // The same note two times side by side is not a cycle.
+        for i in 5..7 { assert r.shows(block(r.s, i).child("embed").child("body").index(0)) }
+
+        // The poll sees the repair of a file that was not readable.
+        send(mut r, .Poll)
+        write("/v/bad.md", "good")?
+        send(mut r, .Poll)
+        assert r.shows(block(r.s, 4).child("embed"))
+    }
+}
+
+test "a theme change keeps the diagrams of an embedded note" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("![[other]]")?
+        write("/v/other.md", "```mermaid\nflowchart LR\n A --> B\n```\n")?
+        r.s.ready.forget_notes()
+        r.s.prepare()
+        r.frame()
+        let diagram = block(r.s, 0).child("embed").child("body").index(0).child("diagram")
+        assert r.shows(diagram)
+        send(mut r, .ToggleTheme)
+        assert r.shows(diagram)
+    }
+}
+
+test "a save does not hide a new file from the poll" {
     provide { std.sys.MemFs } {
         let r = open_rig("text")?
-        let inner = bm.doc.Doc { blocks: [make_block(0, .EmbedBlock(target("deep/inner")))] }
-        let outer = bm.doc.Doc { blocks: [make_block(0, .EmbedBlock(target("other")))] }
-        r.s.show_doc(bm.doc.Doc { blocks: [make_block(0, .EmbedBlock(target("other"))), make_block(1, .EmbedBlock(target("deep/inner")))] })
-        r.s.ready.embeds.insert("other.md", .Some(move inner))
-        r.s.ready.embeds.insert("deep/inner.md", .Some(move outer))
-        r.s.ready.links.insert(link_key("other.md", "deep/inner"), .Some("deep/inner.md"))
-        r.s.ready.links.insert(link_key("deep/inner.md", "other"), .Some("other.md"))
-        r.frame()
-        let first = block(r.s, 0).child("embed").child("body").index(0)
-        assert r.shows(first.child("embed").child("body").index(0).child("file"))
+        send(mut r, .Poll)
+        r.focus_editor()
+        r.type_text("!")
+        write("/v/external.md", "new")?
+        r.cmd('s')
+        send(mut r, .Poll)
+        assert r.s.vault.entries.any({ e => e.rel == "external.md" })
+        assert r.s.note.disk is .Same && !r.s.note.dirty
     }
 }
 

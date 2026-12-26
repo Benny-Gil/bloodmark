@@ -89,7 +89,7 @@ priv fn parse_args(args: Vec<str>) -> Options {
 /// welcome text when there is no such folder.
 pub fn start(path: Option<str>) -> Shell needs { std.sys.Fs } {
     let wanted = path ?? "samples"
-    let note = is_note_path(wanted)
+    let note = bm.vault.is_note_path(wanted)
     let root = if note { std.path.parent(wanted) ?? "." } else { wanted.clone() }
     let scanned = try bm.vault.scan_vault(if root.is_empty() { "." } else { root })
     match move scanned {

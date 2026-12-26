@@ -340,7 +340,7 @@ priv fn Shell.path_of(s: Shell, rel: str) -> str { std.path.join(s.vault.root, r
 /// Shows a note. Unsaved edits of the old note stay in memory.
 pub fn Shell.open(mut s: Shell, rel: str) -> bool needs { std.sys.Fs } {
     if rel == s.note.rel { return true }
-    if !is_note_path(rel) {
+    if !bm.vault.is_note_path(rel) {
         s.status = "Bloodmark opens Markdown notes only: $rel"
         return false
     }
@@ -430,7 +430,7 @@ priv fn Shell.poll_disk(mut s: Shell) needs { std.sys.Fs } {
     }
     let folders = paths.len()
     if !s.note.rel.is_empty() { paths.push(s.path_of(s.note.rel)) }
-    for rel in s.ready.embeds.keys_view() { paths.push(s.path_of(rel)) }
+    for rel in s.ready.notes.keys_view() { paths.push(s.path_of(rel)) }
     let changes = bm.vault.poll_changed(mut s.poll, paths)
     if changes.is_empty() { return }
     let own = s.path_of(s.note.rel)
@@ -470,20 +470,13 @@ priv fn Shell.save(mut s: Shell) needs { std.sys.Fs } {
         return
     }
     let path = s.path_of(s.note.rel)
-    if write_note(path, mut s.note) {
-        s.accept_write(path)
+    if write_note(path, mut s.note, mut s.poll) {
         s.status = "Saved ${s.note.rel}."
     } else if s.note.disk is .Changed(_) {
         s.status = "The file changed on the disk. Reload it or keep your text first."
     } else {
         s.status = "Bloodmark cannot write ${s.note.rel}."
     }
-}
-
-/// The atomic save also changes the folder, so accept both.
-priv fn Shell.accept_write(mut s: Shell, path: str) needs { std.sys.Fs } {
-    s.poll.accept(path)
-    s.poll.accept(std.path.parent(path) ?? s.vault.root.clone())
 }
 
 /// Saves every note with edits. Returns false when one of them stays unsaved.
@@ -493,9 +486,7 @@ priv fn Shell.save_all(mut s: Shell) -> bool needs { std.sys.Fs } {
     let parked = std.mem.take(mut s.parked)
     for note in move parked {
         let path = s.path_of(note.rel)
-        if !(note.disk is .Changed(_)) && write_note(path, mut note) {
-            s.accept_write(path)
-        } else {
+        if note.disk is .Changed(_) || !write_note(path, mut note, mut s.poll) {
             s.status = "Bloodmark did not save ${note.rel}, because the file changed or is not writable."
             kept.push(move note)
         }
@@ -505,7 +496,7 @@ priv fn Shell.save_all(mut s: Shell) -> bool needs { std.sys.Fs } {
 }
 
 /// Writes a note unless the disk has text that the user did not see.
-priv fn write_note(path: str, mut note: Note) -> bool needs { std.sys.Fs } {
+priv fn write_note(path: str, mut note: Note, mut poll: bm.vault.PollState) -> bool needs { std.sys.Fs } {
     let text = note.editor.text().to_owned()
     let now: Option<str> = try bm.vault.load_note(path)
     if now is .Some(t) {
@@ -517,54 +508,34 @@ priv fn write_note(path: str, mut note: Note) -> bool needs { std.sys.Fs } {
         return false
     }
     if (try bm.vault.save_note(path, text)).is_err() { return false }
+    bm.vault.mark_saved(mut poll, path)
     note.saved = text
     note.disk = .Same
     note.check()
     true
 }
 
-/// Creates an empty note from the text of the new note field.
+/// Creates a note from the text of the new note field. `bm.vault` checks the path.
 priv fn Shell.create(mut s: Shell, typed: str) -> bool needs { std.sys.Fs } {
-    let .Some(rel) = new_note_path(typed) else {
-        s.status = "Use a name such as Ideas or Projects/Ideas."
-        return false
+    let name = typed.trim()
+    let made = try {
+        Option.Some(bm.vault.create_note(s.vault.root, name, "# ${bm.vault.display_name(name)}\n\n")?)
+    } catch {
+        bm.vault.BadNotePath { reason, .. } => {
+            s.status = "Bloodmark cannot use this name: $reason."
+            .None
+        }
+        std.sys.IoError { kind, .. } => {
+            s.status = if kind is .Exists { "The note $name exists already." } else { "Bloodmark cannot create $name." }
+            .None
+        }
     }
-    let path = s.path_of(rel)
-    if std.sys.Fs.exists(path) ?? true {
-        s.status = "The note $rel exists already."
-        return false
-    }
-    let parts = rel.split("/")
-    let title = parts[parts.len() - 1]
-    let text = "# ${title[..title.len() - 3]}\n\n"
-    let folder = std.path.parent(path) ?? s.vault.root.clone()
-    let made = (try std.sys.Fs.make_dir_all(folder)).is_ok()
-    if !made || (try bm.vault.save_note(path, text)).is_err() {
-        s.status = "Bloodmark cannot create $rel."
-        return false
-    }
+    let .Some(rel) = made else { return false }
+    bm.vault.mark_saved(mut s.poll, s.path_of(rel))
     s.naming = .None
     s.rescan()
-    s.accept_write(path)
     let opened = s.open(rel)
     let end = s.note.editor.text().len()
     s.note.editor.select(end, end)
     opened
 }
-
-/// Turns a typed name into a path inside the vault. Refuses each name that can leave the
-/// vault or that the vault scan hides.
-pub fn new_note_path(typed: str) -> Option<str> {
-    let name = typed.trim()
-    if name.is_empty() || name.contains("\\") || name.contains(":") || name.contains("\0") { return .None }
-    let bare = if is_note_path(name) { name[..name.len() - 3].clone() } else { name }
-    let parts: Vec<str> = []
-    for part in bare.split("/") {
-        let clean = part.trim()
-        if clean.is_empty() || clean.starts_with(".") { return .None }
-        parts.push(clean)
-    }
-    .Some("${std.text.join(parts, "/")}.md")
-}
-
-pub fn is_note_path(rel: str) -> bool { rel.lower().ends_with(".md") }

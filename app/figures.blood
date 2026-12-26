@@ -18,7 +18,7 @@ pub fn math_size(s: Shell, tex: str, display: bool) -> ui.Size {
 
 /// Draws a formula in the middle of a box. A formula with an error shows its source.
 pub fn draw_math(s: Shell, mut v: ui.View<Msg>, p: Place, key: str, tex: str, display: bool, w: f32, h: f32) {
-    let k = p.look
+    let k: view Look = p.look
     let .Some(r) = s.ready.math.get_view(math_key(tex, display)) else { return }
     match r {
         .Failed { .. } => {
@@ -80,7 +80,7 @@ pub fn draw_mermaid(s: Shell, mut v: ui.View<Msg>, p: Place, src: str, width: f3
             draw_failure(mut v, p, "Mermaid cannot draw this diagram$at", message, src, width)
         }
         .Ready(scene) => {
-            let k = p.look
+            let k: view Look = p.look
             let room = width - 24.0
             let scale = if scene.width * scene.fit_scale > room { room / scene.width } else { scene.fit_scale }
             let size = ui.Size { w: scene.width * scale, h: scene.height * scale }
@@ -155,7 +155,7 @@ priv fn draw_stroke(mut c: ui.canvas.Ctx, st: mermaid.Stroke, scale: f32) {
 
 /// The card for a block that the app cannot draw.
 pub fn draw_failure(mut v: ui.View<Msg>, p: Place, title: str, detail: str, src: str, width: f32) {
-    let k = p.look
+    let k: view Look = p.look
     let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.danger, 0.10)), radius: 8.0, border: .Some(wash(p.bg, k.danger, 0.45)), border_w: 1.0 })
     v.col("failure", ui.Box { w: .Fixed(width), gap: 6.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
         v.text("title", title, v.style(ui.Style { color: .Some(k.danger), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
@@ -165,7 +165,7 @@ pub fn draw_failure(mut v: ui.View<Msg>, p: Place, title: str, detail: str, src:
 }
 
 pub fn draw_code(s: Shell, mut v: ui.View<Msg>, p: Place, lang: str, code: str, width: f32) {
-    let k = p.look
+    let k: view Look = p.look
     let font = ui.Font.sized(MONO_PT, ui.FACE_MONO)
     let cell = v.measure_text("0", font)
     let fit = ((width - 28.0) / (if cell > 1.0 { cell } else { 8.0 })).to_u64()

@@ -8,7 +8,6 @@ pub const FACE_MATH: u8 = 18
 
 pub const MONO_PT: f32 = 13.0
 
-@derive(Copy)
 pub struct Look {
     pub dark: bool
     pub theme: ui.tokens.Theme
