@@ -1,0 +1,28 @@
+/// The desktop services that the shell uses. A test provides its own layer.
+namespace bm.app
+
+pub service Desk {
+    fn read_clipboard() -> Option<str>
+    fn write_clipboard(text: str) -> bool
+    fn open_url(url: str) -> bool
+}
+
+/// `host` is the handle of the open window.
+pub layer Desk.Live(host: u64): Desk needs { ui.WindowHost, std.sys.Process } {
+    fn read_clipboard() -> Option<str> { ui.engine.host_clipboard_read(host) }
+
+    fn write_clipboard(text: str) -> bool { ui.engine.host_clipboard_write(host, text) }
+
+    fn open_url(url: str) -> bool {
+        // A note can come from another person. Do not let a link open a local file or an app.
+        if !is_web_url(url) { return false }
+        let cmd = std.sys.command("/usr/bin/open")
+        cmd.args.push(url.clone())
+        (try std.sys.Process.run_status(cmd)).is_ok()
+    }
+}
+
+pub fn is_web_url(url: str) -> bool {
+    let low = url.lower()
+    low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:")
+}

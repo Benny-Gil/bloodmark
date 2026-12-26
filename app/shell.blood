@@ -1,148 +1,235 @@
-/// The window contents: sidebar, editor pane, preview pane and mode toggle.
-/// `draw` reads the state and `on` changes it. Neither touches the disk.
+/// The window: toolbar, sidebar, panes, status line and dialogs.
 namespace bm.app
 
-@derive(Copy, Eq, Show)
-pub enum Mode { Edit, Split, Preview }
+priv const TOOLBAR_H: f32 = 48.0
+priv const STATUS_H: f32 = 26.0
+priv const BANNER_H: f32 = 44.0
+priv const SIDEBAR_W: f32 = 240.0
+priv const CMD: ui.Mods = ui.Mods { cmd: true }
 
-@derive(Copy, Eq, Show)
-pub enum Msg {
-    SetMode(Mode)
-    /// A position in `Shell.vault.entries`.
-    Open(u64)
-}
-
-pub struct Shell {
-    pub mode: Mode = .Split
-    pub vault: bm.vault.Vault
-    /// The path of the open note, relative to the vault. Empty for no note.
-    pub open_rel: str = ""
-    pub source: str = ""
-    pub doc: bm.doc.Doc = bm.doc.Doc {}
-    /// The last disk error, shown under the panes.
-    pub status: str = ""
-    pub book: Option<ui.SharedDocument> = .None
-    pub pane: Option<ui.authority.Owner> = .None
-}
-
-/// `ui.app.run` gives its only window this number. An editor pane that is
-/// mounted for another window draws nothing.
-priv const MAIN_WINDOW: u64 = 1
-priv const PREVIEW_WIDTH: f32 = 520.0
-
-pub fn Shell.new(move vault: bm.vault.Vault) -> Shell { Shell { vault } }
-
-/// Shows `source` as the note `rel` in both panes.
-pub fn Shell.show(mut s: Shell, rel: str, source: str) {
-    s.open_rel = rel.clone()
-    s.source = source.clone()
-    s.doc = bm.doc.parse(source)
-    s.status = ""
-    s.pane = .None
-    s.book = .None
-    let .Some(book) = ui.SharedDocument.new(ui.key("note"), source.clone(), ui.doc.HistoryLimit {}, 2) else { return }
-    s.pane = book.mount(ui.key("editor"), MAIN_WINDOW)
-    s.book = .Some(move book)
-}
+pub fn switcher_field_id() -> ui.Id { ui.key("root").child("switcher").child("card").child("query") }
+pub fn new_field_id() -> ui.Id { ui.key("root").child("body").child("lower").child("sidebar").child("new").child("name") }
 
 pub fn draw(s: Shell, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let page = v.style(ui.Style { bg: .Some(t.bg) })
-    v.row("root", ui.Box { h: .Fill, style: page }) { mut v =>
-        draw_sidebar(s, mut v, t)
-        v.col("main", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
-            v.row("bar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                mode_button(mut v, s.mode, .Edit, "edit", "Edit")
-                mode_button(mut v, s.mode, .Split, "split", "Split")
-                mode_button(mut v, s.mode, .Preview, "preview", "Preview")
-            }
-            v.row("panes", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
-                if s.mode != .Preview { draw_editor(s, mut v, t) }
-                if s.mode != .Edit { draw_preview(s, mut v, t) }
-            }
-            if !s.status.is_empty() { v.text("status", s.status, v.style(ui.Style { color: .Some(t.muted) })) }
-        }
-    }
-}
-
-/// Handles messages that need no disk access. `main` handles `Open`.
-pub fn on(mut s: Shell, msg: Msg) {
-    match msg {
-        .SetMode(mode) => s.mode = mode
-        .Open(_) => {}
-    }
-}
-
-priv fn mode_button(mut v: ui.View<Msg>, current: Mode, mode: Mode, key: str, label: str) {
-    let kind: ui.kit.ButtonKind = if current == mode { .Primary } else { .Secondary }
-    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm }, .Dark, .SetMode(mode))
-}
-
-priv fn draw_sidebar(s: Shell, mut v: ui.View<Msg>, t: ui.Theme) {
-    let panel = v.style(ui.Style { bg: .Some(t.surface) })
-    let folder = v.style(ui.Style { color: .Some(t.muted) })
-    let row = ui.Style { color: .Some(t.text), radius: 6.0, pad: ui.Insets.xy(8.0, 4.0), hover_bg: .Some(t.border) }
-    let note = v.style(row)
-    let selected = v.style(ui.Style { bg: .Some(t.border), ..row })
-    v.scroll("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 2.0, pad: ui.Insets.all(12.0), style: panel }) { mut v =>
-        for i in 0..s.vault.entries.len() {
-            let e: view bm.vault.VaultEntry = s.vault.entries[i]
-            if !e.is_dir && !e.is_note() { continue }
-            let indent = e.depth.to_f32() * 12.0
-            v.row_ix(i, ui.Box { pad: ui.Insets { left: indent } }) { mut v =>
-                if e.is_dir {
-                    v.text("folder", e.name, folder)
-                } else {
-                    v.button_styled("note", e.name, if e.rel == s.open_rel { selected } else { note }, .Open(i))
+    let k = Look.of(s.dark)
+    let width = v.width()
+    let height = v.height()
+    let side = if s.sidebar { SIDEBAR_W } else { 0.0 }
+    let main_w = width - side
+    let banner = if s.note.disk is .Changed(_) { BANNER_H } else { 0.0 }
+    let pane_h = height - TOOLBAR_H - STATUS_H - banner
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(k.bg) }) }) { mut v =>
+        shortcuts(mut v)
+        v.col("body", ui.Box { h: .Fill }) { mut v =>
+            draw_toolbar(s, mut v, k)
+            v.row("lower", ui.Box { h: .Fixed(height - TOOLBAR_H) }) { mut v =>
+                if s.sidebar { draw_sidebar(s, mut v, k, height - TOOLBAR_H) }
+                v.col("main", ui.Box { w: .Fixed(main_w), h: .Fill }) { mut v =>
+                    if banner > 0.0 { draw_banner(mut v, k) }
+                    v.row("panes", ui.Box { h: .Fixed(pane_h) }) { mut v =>
+                        let half = if s.mode is .Split { (main_w - 1.0) / 2.0 } else { main_w }
+                        if !(s.mode is .Preview) { draw_editor(s, mut v, k, half, pane_h) }
+                        if s.mode is .Split { v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fixed(pane_h), style: v.style(ui.Style { bg: .Some(k.border) }) }) }
+                        if !(s.mode is .Edit) { draw_preview(s, mut v, k, half) }
+                    }
+                    draw_status(s, mut v, k)
                 }
             }
         }
+        if s.switcher is .Some(w) { draw_switcher(mut v, w, k, width, height) }
+        if s.closing { draw_close_dialog(s, mut v, k, width, height) }
     }
 }
 
-priv fn draw_editor(s: Shell, mut v: ui.View<Msg>, t: ui.Theme) {
-    let ink = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_MONO) })
-    v.scroll("edit", ui.Box { h: .Fill }) { mut v =>
-        if s.book is .Some(book) && s.pane is .Some(pane) {
-            v.editor_styled("source", "Markdown source", book, pane, ink)
+priv fn shortcuts(mut v: ui.View<Msg>) {
+    v.key(.Char { ch: '1' }, CMD, .SetMode(.Edit))
+    v.key(.Char { ch: '2' }, CMD, .SetMode(.Split))
+    v.key(.Char { ch: '3' }, CMD, .SetMode(.Preview))
+    v.key(.Char { ch: 'e' }, CMD, .CycleMode)
+    v.key(.Char { ch: 'b' }, CMD, .ToggleSidebar)
+    v.key(.Char { ch: 'o' }, CMD, .OpenSwitcher)
+    v.key(.Char { ch: 's' }, CMD, .Save)
+    v.key(.Char { ch: 'n' }, CMD, .StartNew)
+}
+
+priv fn icon_button(mut v: ui.View<Msg>, k: Look, key: str, symbol: str, label: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style { radius: 6.0, bg: .Some(if on { k.raised } else { k.panel }), hover_bg: .Some(k.raised) })
+    v.row(key, ui.Box { w: .Fixed(30.0), h: .Fixed(28.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        v.system_symbol("icon", symbol, 18.0, 14.0, 1, .Color { color: if on { k.text } else { k.muted } })
+    }
+    v.describe(0, label)
+}
+
+priv fn draw_toolbar(s: Shell, mut v: ui.View<Msg>, k: Look) {
+    let bar = v.style(ui.Style { bg: .Some(k.panel) })
+    v.row("toolbar", ui.Box { h: .Fixed(TOOLBAR_H - 1.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: bar }) { mut v =>
+        icon_button(mut v, k, "sidebar", "sidebar.left", "Sidebar (Command B)", s.sidebar, .ToggleSidebar)
+        icon_button(mut v, k, "switch", "magnifyingglass", "Quick switcher (Command O)", false, .OpenSwitcher)
+        v.row("title", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 6.0 } }) { mut v =>
+            v.text("path", if s.note.rel.is_empty() { "Welcome" } else { s.note.rel }, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(13.5, ui.FACE_MEDIUM) }))
+            if s.note.dirty { v.text("dirty", "•", v.style(ui.Style { color: .Some(k.accent), font: ui.Font.sized(18.0, ui.FACE_BOLD) })) }
+        }
+        let count = v.style(ui.Style { color: .Some(k.faint), font: ui.Font { tabular_digits: true, ..ui.Font.sized(12.0, ui.FACE_REGULAR) } })
+        v.row("count", ui.Box { w: .Hug, pad: ui.Insets { right: 8.0 } }) { mut v => v.text("text", "${s.words} words  ${s.chars} characters", count) }
+        let frame = v.style(ui.Style { bg: .Some(k.raised), radius: 7.0 })
+        v.row("modes", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.all(2.0), style: frame }) { mut v =>
+            mode_button(mut v, k, s.mode, .Edit, "edit", "Edit")
+            mode_button(mut v, k, s.mode, .Split, "split", "Split")
+            mode_button(mut v, k, s.mode, .Preview, "preview", "Preview")
+        }
+        icon_button(mut v, k, "theme", if s.dark { "sun.max" } else { "moon" }, if s.dark { "Light theme" } else { "Dark theme" }, false, .ToggleTheme)
+        let save = v.style(ui.Style {
+            bg: .Some(if s.note.dirty { k.accent } else { k.raised })
+            color: .Some(if s.note.dirty { k.on_accent } else { k.muted })
+            radius: 6.0
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        })
+        v.button_box("save", "Save", .Fixed(56.0), .Fixed(28.0), save, .Save)
+    }
+    v.rect("edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(k.border) }) })
+}
+
+priv fn mode_button(mut v: ui.View<Msg>, k: Look, current: Mode, mode: Mode, key: str, label: str) {
+    let on = current == mode
+    let style = v.style(ui.Style {
+        bg: .Some(if on { k.bg } else { k.raised })
+        color: .Some(if on { k.text } else { k.muted })
+        hover_color: .Some(k.text)
+        radius: 5.0
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+    })
+    v.button_box(key, label, .Fixed(74.0), .Fixed(24.0), style, .SetMode(mode))
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+}
+
+priv fn draw_sidebar(s: Shell, mut v: ui.View<Msg>, k: Look, height: f32) {
+    let panel = v.style(ui.Style { bg: .Some(k.panel) })
+    v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fixed(height), style: panel }) { mut v =>
+        draw_new_note(s, mut v, k)
+        v.scroll("tree", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 16.0 } }) { mut v =>
+            if !s.has_vault() { v.text("none", "No vault is open.", v.style(ui.Style { color: .Some(k.faint), pad: ui.Insets.all(8.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })) }
+            for i in 0..s.vault.entries.len() {
+                let e: view bm.vault.VaultEntry = s.vault.entries[i]
+                if (e.is_dir || e.is_note()) && !is_hidden(s.closed_folders, e.rel) { draw_entry(s, mut v, k, i, e) }
+            }
         }
     }
 }
 
-/// Stage 1 preview: one text line for each block. It calls each `bm.diagram`
-/// entry point, so the build proves that the packages link together.
-priv fn draw_preview(s: Shell, mut v: ui.View<Msg>, t: ui.Theme) {
-    let body = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
-    let head = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(22.0, ui.FACE_MEDIUM) })
-    v.scroll("preview", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-        for i in 0..s.doc.blocks.len() {
-            let style = if s.doc.blocks[i].kind is .Heading { .. } { head } else { body }
-            v.item_styled(i, block_label(s.doc.blocks[i]), style)
+/// True when the entry is below a closed folder.
+priv fn is_hidden(closed: Vec<str>, rel: str) -> bool {
+    for folder in closed {
+        if rel.starts_with("$folder/") { return true }
+    }
+    false
+}
+
+priv fn draw_entry(s: Shell, mut v: ui.View<Msg>, k: Look, ix: u64, e: bm.vault.VaultEntry) {
+    let active = !e.is_dir && e.rel == s.note.rel
+    let style = v.style(ui.Style { bg: .Some(if active { wash(k.panel, k.accent, 0.20) } else { k.panel }), hover_bg: .Some(if active { wash(k.panel, k.accent, 0.26) } else { k.raised }), radius: 5.0, clip_children: true })
+    v.row_ix(ix, ui.Box { h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 6.0 + e.depth.to_f32() * 14.0, right: 6.0 }, style }) { mut v =>
+        v.on_click(if e.is_dir { .ToggleFolder(e.rel.clone()) } else { .Open(e.rel.clone()) })
+        let symbol = if !e.is_dir { "doc.text" } else if s.closed_folders.contains(e.rel) { "chevron.right" } else { "chevron.down" }
+        v.system_symbol("icon", symbol, 14.0, if e.is_dir { 9.0 } else { 11.0 }, 1, .Color { color: if active { k.accent } else { k.faint } })
+        v.text("name", e.name, v.style(ui.Style { color: .Some(if e.is_dir { k.muted } else { k.text }), font: ui.Font.sized(13.0, if e.is_dir || active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }) }))
+        if !e.is_dir && s.is_unsaved(e.rel) { v.text("dirty", "•", v.style(ui.Style { color: .Some(k.accent), font: ui.Font.sized(15.0, ui.FACE_BOLD) })) }
+    }
+    v.describe(if active { ui.SELECTED } else { 0 }, e.name)
+}
+
+priv fn draw_new_note(s: Shell, mut v: ui.View<Msg>, k: Look) {
+    v.col("new", ui.Box { pad: ui.Insets.all(8.0) }) { mut v =>
+        if s.naming is .Some(name) {
+            let style = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), border: .Some(k.accent), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+            v.field("name", "New note name", name, ui.FieldSpec { h: .Fixed(28.0), font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)), style }) { move text => .NameNew(move text) }
+            v.on_key(.Enter, ui.Mods {}, .CreateNew)
+            v.on_key(.Escape, ui.Mods {}, .CancelNew)
+        } else {
+            let style = v.style(ui.Style { bg: .Some(k.panel), hover_bg: .Some(k.raised), color: .Some(k.muted), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+            v.button_box("start", "+ New", .Fill, .Fixed(28.0), style, .StartNew)
         }
     }
 }
 
-priv fn block_label(b: bm.doc.Block) -> str {
-    match b.kind {
-        .Heading { inlines, .. } => plain_text(inlines)
-        .Paragraph(inlines) => plain_text(inlines)
-        .MermaidBlock(src) => match bm.diagram.layout_mermaid(src, .Dark, PREVIEW_WIDTH) {
-            .Ready(scene) => "Mermaid diagram with ${scene.labels.len()} labels"
-            .Failed { message, .. } => "Mermaid: $message"
+priv fn draw_banner(mut v: ui.View<Msg>, k: Look) {
+    let (tone, symbol) = callout_look("warning", k.dark)
+    let bar = v.style(ui.Style { bg: .Some(wash(k.bg, tone, 0.18)) })
+    v.row("banner", ui.Box { h: .Fixed(BANNER_H), gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: bar }) { mut v =>
+        v.system_symbol("icon", symbol, 18.0, 14.0, 1, .Color { color: tone })
+        v.row("words", ui.Box {}) { mut v =>
+            v.text("text", "Another program changed this file, and you have unsaved edits.", v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
         }
-        .CodeBlock { lang, code } => "Code with ${bm.diagram.highlight_code(lang, code, .Dark).len()} lines"
-        .MathBlock(tex) => match bm.diagram.render_math(tex, true, .Dark) {
-            .Ready { layout, .. } => "Formula with ${layout.items.len()} items"
-            .Failed { message, .. } => "Math: $message"
-        }
-        _ => "This block type has no preview yet."
+        small_button(mut v, k, "reload", "Reload", 72.0, true, .ReloadDisk)
+        small_button(mut v, k, "dismiss", "Dismiss", 72.0, false, .KeepMine)
     }
 }
 
-priv fn plain_text(inlines: Vec<bm.doc.Inline>) -> str {
-    let out = ""
-    for x in inlines {
-        if x.kind is .Text(text) { out.push(text) }
+priv fn small_button(mut v: ui.View<Msg>, k: Look, key: str, label: str, width: f32, strong: bool, move msg: Msg) {
+    let bg = if strong { k.accent } else { k.raised }
+    let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(wash(bg, k.text, 0.12)), color: .Some(if strong { k.on_accent } else { k.text }), radius: 6.0, font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center) })
+    v.button_box(key, label, .Fixed(width), .Fixed(26.0), style, move msg)
+}
+
+priv fn draw_status(s: Shell, mut v: ui.View<Msg>, k: Look) {
+    let bar = v.style(ui.Style { bg: .Some(k.panel) })
+    let ink = v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.row("status", ui.Box { h: .Fixed(STATUS_H), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: bar }) { mut v =>
+        v.row("words", ui.Box {}) { mut v => v.text("text", s.status, ink) }
+        let at = s.note.editor.sel.caret
+        let row = s.note.editor.rows[s.note.editor.row_of(at)]
+        v.text("caret", "Line ${row.line + 1} of ${s.note.editor.line_count()}", ink)
     }
-    out
+}
+
+/// A dimmed layer that stops input to the window behind it.
+priv fn draw_layer(mut v: ui.View<Msg>, key: str, k: Look, top: f32, card_w: f32, move dismiss: Msg, body: (mut ui.View<Msg>) -> ()) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.45)), overlay: true })
+    v.col(key, ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top }, style: shade }) { mut v =>
+        v.key(.Escape, ui.Mods {}, dismiss.clone())
+        let card = v.style(ui.Style { bg: .Some(k.panel), radius: 12.0, border: .Some(k.border), border_w: 1.0, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.35, overlay: true })
+        v.col("card", ui.Box { w: .Fixed(card_w), gap: 8.0, pad: ui.Insets.all(12.0), style: card }) { mut v => body(mut v) }
+        v.describe_dialog()
+    }
+}
+
+priv fn draw_switcher(mut v: ui.View<Msg>, w: Switcher, k: Look, width: f32, height: f32) {
+    let card_w = if width < 640.0 { width - 80.0 } else { 560.0 }
+    draw_layer(mut v, "switcher", k, height * 0.12, card_w, .CloseSwitcher) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), border: .Some(k.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), font: ui.Font.sized(16.0, ui.FACE_REGULAR), overlay: true })
+        v.field("query", "Find a note", w.query, ui.FieldSpec { h: .Fixed(40.0), font: .Some(ui.Font.sized(16.0, ui.FACE_REGULAR)), style }) { move text => .Query(move text) }
+        v.on_key(.Down, ui.Mods {}, .Choose(true))
+        v.on_key(.Up, ui.Mods {}, .Choose(false))
+        v.on_key(.Enter, ui.Mods {}, .Accept)
+        v.on_key(.Escape, ui.Mods {}, .CloseSwitcher)
+        if w.hits.is_empty() {
+            v.text("none", "No note matches.", v.style(ui.Style { color: .Some(k.muted), pad: ui.Insets.all(8.0), font: ui.Font.sized(13.5, ui.FACE_REGULAR), overlay: true }))
+        }
+        v.col("hits", ui.Box { gap: 2.0 }) { mut v =>
+            for i in 0..w.hits.len() {
+                let on = i == w.at
+                let row = v.style(ui.Style { bg: .Some(if on { wash(k.panel, k.accent, 0.22) } else { k.panel }), hover_bg: .Some(k.raised), radius: 6.0, overlay: true })
+                v.row_ix(i, ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: row }) { mut v =>
+                    v.on_click(.Open(w.hits[i].rel.clone()))
+                    v.text("name", w.hits[i].name, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(14.0, ui.FACE_MEDIUM), overlay: true }))
+                    v.text("path", w.hits[i].rel, v.style(ui.Style { color: .Some(k.faint), font: ui.Font.sized(12.0, ui.FACE_REGULAR), overlay: true }))
+                }
+                v.describe(if on { ui.SELECTED } else { 0 }, w.hits[i].name)
+            }
+        }
+    }
+}
+
+priv fn draw_close_dialog(s: Shell, mut v: ui.View<Msg>, k: Look, width: f32, height: f32) {
+    let card_w = if width < 480.0 { width - 40.0 } else { 420.0 }
+    draw_layer(mut v, "closing", k, height * 0.28, card_w, .CancelClose) { mut v =>
+        let n = s.unsaved()
+        v.text("title", if n == 1 { "Save the changes to 1 note?" } else { "Save the changes to $n notes?" }, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), overlay: true }))
+        v.text("detail", "Bloodmark loses the changes if you do not save them.", v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR), overlay: true }))
+        v.row("actions", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 8.0 } }) { mut v =>
+            small_button(mut v, k, "discard", "Do not save", 96.0, false, .DiscardAndQuit)
+            small_button(mut v, k, "cancel", "Cancel", 72.0, false, .CancelClose)
+            small_button(mut v, k, "save", "Save", 72.0, true, .SaveAndQuit)
+        }
+    }
 }

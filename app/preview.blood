@@ -1,0 +1,385 @@
+/// The preview of a parsed note. Each function draws one block into a column of `width`.
+namespace bm.app
+
+priv const MAX_EMBED_DEPTH: u64 = 4
+
+priv fn scroll_key(rel: str) -> str { if rel.is_empty() { "page" } else { rel.clone() } }
+
+/// The scroll area of the open note.
+pub fn preview_id(s: Shell) -> ui.Id {
+    ui.key("root").child("body").child("lower").child("main").child("panes").child("preview").child(scroll_key(s.note.rel))
+}
+
+/// Scrolls the preview to a block. `ui` has no command for this, so the caller gives the
+/// scene of the window. Returns false until a frame has drawn the block.
+pub fn scroll_to_block(mut w: ui.Scene<Msg>, s: Shell, block: u64) -> bool {
+    let area = preview_id(s)
+    let .Some(seen) = w.rect_of(area) else { return false }
+    let .Some(r) = w.rect_of(area.child("doc").index(block)) else { return false }
+    let .Some(range) = w.scroll_range_for(area.bits) else { return false }
+    let _ = w.eph.pan(area, r.y - seen.y - 12.0, range.most, range.height, w.now_ns, .None)
+    w.invalidate()
+    true
+}
+
+pub fn draw_preview(s: Shell, mut v: ui.View<Msg>, k: Look, width: f32) {
+    let page = v.style(ui.Style { bg: .Some(k.bg) })
+    // A new key for each note starts the note at its top.
+    v.col("preview", ui.Box { w: .Fixed(width), h: .Fill, style: page }) { mut v =>
+        v.scroll(scroll_key(s.note.rel), ui.Box { h: .Fill }) { mut v =>
+            let room = width - 56.0
+            let text_w = if room > 760.0 { 760.0 } else { room }
+            let p = Place { look: k, bg: k.bg, rel: s.note.rel.clone(), live: true, trail: [s.note.rel.clone()] }
+            let side = (width - text_w) / 2.0
+            v.col("doc", ui.Box { w: .Fixed(width), gap: 14.0, pad: ui.Insets { left: side, right: side, top: 24.0, bottom: 120.0 } }) { mut v =>
+                if s.doc.frontmatter is .Some(fm) { draw_properties(s, mut v, p, fm, text_w) }
+                if s.doc.blocks.is_empty() {
+                    v.text("empty", "This note is empty.", v.style(ui.Style { color: .Some(k.faint), font: ui.Font.sized(15.0, ui.FACE_REGULAR) }))
+                }
+                draw_blocks(s, mut v, p, s.doc.blocks, text_w)
+            }
+        }
+    }
+}
+
+pub fn draw_blocks(s: Shell, mut v: ui.View<Msg>, p: Place, blocks: Vec<bm.doc.Block>, width: f32) {
+    for i in 0..blocks.len() {
+        v.col_ix(i, ui.Box { w: .Fixed(width) }) { mut v => draw_block(s, mut v, p, blocks[i], width) }
+    }
+}
+
+priv fn body_text(k: Look) -> TextSpec { TextSpec { color: k.text } }
+
+priv fn draw_block(s: Shell, mut v: ui.View<Msg>, p: Place, b: bm.doc.Block, width: f32) {
+    let k = p.look
+    match b.kind {
+        .Heading { level, inlines, .. } => draw_heading(s, mut v, p, level, inlines, width)
+        .Paragraph(inlines) => {
+            if inlines.len() == 1 && inlines[0].kind is .Embed(link) {
+                draw_embed(s, mut v, p, link, width)
+            } else if inlines.len() == 1 && inlines[0].kind is .Image { url, alt, .. } {
+                draw_file_card(mut v, p, "photo", if alt.is_empty() { url } else { alt }, url, .None, width)
+            } else {
+                draw_inlines(s, mut v, p, "text", inlines, body_text(k), width)
+            }
+        }
+        .Quote(body) => {
+            let bar = v.style(ui.Style { bg: .Some(k.border) })
+            let inner = v.style(ui.Style { bg: .Some(p.bg) })
+            v.col("quote", ui.Box { w: .Fixed(width), pad: ui.Insets { left: 3.0 }, style: bar }) { mut v =>
+                v.col("body", ui.Box { w: .Fixed(width - 3.0), gap: 10.0, pad: ui.Insets { left: 16.0 }, style: inner }) { mut v =>
+                    draw_blocks(s, mut v, p, body, width - 19.0)
+                }
+            }
+        }
+        .Callout(c) => draw_callout(s, mut v, p, b.span.start, c, width)
+        .List(list) => draw_list(s, mut v, p, list, width)
+        .Table(t) => draw_table(s, mut v, p, t, width)
+        .CodeBlock { lang, code } => draw_code(s, mut v, p, lang, code, width)
+        .MermaidBlock(src) => draw_mermaid(s, mut v, p, src, width)
+        .MathBlock(tex) => {
+            if s.ready.math.get_view(math_key(tex, true)) is .Some(.Failed { message, .. }) {
+                draw_failure(mut v, p, "This formula has an error", message, tex, width)
+            } else {
+                draw_math(s, mut v, p, "math", tex, true, width, math_size(s, tex, true).h + 16.0)
+            }
+        }
+        .EmbedBlock(link) => draw_embed(s, mut v, p, link, width)
+        .Rule => {
+            v.col("rule", ui.Box { w: .Fixed(width), pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(k.border) }) })
+            }
+        }
+    }
+}
+
+priv fn draw_heading(s: Shell, mut v: ui.View<Msg>, p: Place, level: u64, inlines: Vec<bm.doc.Inline>, width: f32) {
+    let k = p.look
+    let (size, face, top): (f32, u8, f32) = match level {
+        1 => (30.0, ui.FACE_BOLD, 10.0)
+        2 => (23.0, ui.FACE_SEMIBOLD, 16.0)
+        3 => (19.0, ui.FACE_SEMIBOLD, 12.0)
+        4 => (16.5, ui.FACE_SEMIBOLD, 8.0)
+        5 => (15.0, ui.FACE_SEMIBOLD, 6.0)
+        _ => (13.5, ui.FACE_MEDIUM, 6.0)
+    }
+    let color = if level >= 6 { k.muted } else { k.text }
+    v.col("heading", ui.Box { w: .Fixed(width), gap: 6.0, pad: ui.Insets { top } }) { mut v =>
+        draw_inlines(s, mut v, p, "text", inlines, TextSpec { size, face, color, lead: 1.3 }, width)
+        v.describe_heading()
+        if level <= 2 { v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(k.border) }) }) }
+    }
+}
+
+priv fn draw_properties(s: Shell, mut v: ui.View<Msg>, p: Place, fm: bm.doc.Frontmatter, width: f32) {
+    let k = p.look
+    let inner = wash(p.bg, k.text, 0.04)
+    let card = v.style(ui.Style { bg: .Some(inner), radius: 8.0, border: .Some(k.border), border_w: 1.0 })
+    v.col("properties", ui.Box { w: .Fixed(width), gap: 4.0, pad: ui.Insets.xy(14.0, 8.0), style: card }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+            v.on_click(.ToggleProperties)
+            v.system_symbol("arrow", if s.properties_open { "chevron.down" } else { "chevron.right" }, 14.0, 10.0, 2, .Color { color: k.muted })
+            v.text("title", "Properties", v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) }))
+        }
+        v.describe(if s.properties_open { ui.EXPANDED } else { 0 }, "Properties")
+        if !s.properties_open { return }
+        if fm.error is .Some(message) {
+            v.text("error", "The properties are not valid YAML: $message", v.style(ui.Style { color: .Some(k.danger), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
+        }
+        let place = p.on(inner)
+        for i in 0..fm.properties.len() {
+            let prop: view bm.doc.Property = fm.properties[i]
+            v.row_ix(i, ui.Box { gap: 10.0 }) { mut v =>
+                let key = v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+                v.text_box("key", prop.key, .Fixed(110.0), .Fixed(24.0), key)
+                draw_bits(s, mut v, place, "value", property_bits(prop), TextSpec { size: 13.5, color: k.text, lead: 1.78 }, width - 150.0)
+            }
+        }
+    }
+}
+
+priv fn property_bits(prop: bm.doc.Property) -> Vec<Bit> {
+    let faint = Ink { italic: true }
+    match prop.value {
+        .Empty => [Bit { text: "empty", ink: faint }]
+        .Text(t) | .Number(t) => [Bit { text: t.clone(), ink: Ink {} }]
+        .Bool(b) => [Bit { text: if b { "✓ true" } else { "✗ false" }, ink: Ink {} }]
+        .List(items) => {
+            let out: Vec<Bit> = []
+            let tags = prop.key == "tags" || prop.key == "tag"
+            for item in items {
+                if !out.is_empty() { out.push(Bit { text: "  ", ink: Ink {} }) }
+                out.push(Bit { text: if tags { "#$item" } else { item.clone() }, ink: Ink { tone: if tags { .Tag } else { .Code } } })
+            }
+            out
+        }
+    }
+}
+
+priv fn draw_callout(s: Shell, mut v: ui.View<Msg>, p: Place, at: u64, c: bm.doc.Callout, width: f32) {
+    let k = p.look
+    let (tone, symbol) = callout_look(c.kind, k.dark)
+    let open = !c.foldable || s.is_open(p.rel, at, c.default_open)
+    let fill = wash(p.bg, tone, 0.10)
+    let bar = v.style(ui.Style { bg: .Some(tone), radius: 6.0, clip_children: true })
+    let inner = v.style(ui.Style { bg: .Some(fill) })
+    let text_w = width - 4.0 - 28.0
+    v.col("callout", ui.Box { w: .Fixed(width), pad: ui.Insets { left: 4.0 }, style: bar }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(width - 4.0), gap: 8.0, pad: ui.Insets.xy(14.0, 10.0), style: inner }) { mut v =>
+            v.row("head", ui.Box { w: .Fixed(text_w), gap: 8.0, align: .Center }) { mut v =>
+                if c.foldable { v.on_click(.ToggleFold { rel: p.rel.clone(), at, open: !open }) }
+                v.system_symbol("icon", symbol, 18.0, 14.0, 2, .Color { color: tone })
+                let spec = TextSpec { size: 14.5, face: ui.FACE_SEMIBOLD, color: tone, lead: 1.4 }
+                let title_w = text_w - 26.0 - (if c.foldable { 24.0 } else { 0.0 })
+                if c.title.is_empty() {
+                    draw_bits(s, mut v, p.on(fill), "title", [Bit { text: capitalize(c.kind), ink: Ink {} }], spec, title_w)
+                } else {
+                    draw_inlines(s, mut v, p.on(fill), "title", c.title, spec, title_w)
+                }
+                if c.foldable { v.system_symbol("arrow", if open { "chevron.down" } else { "chevron.right" }, 16.0, 11.0, 2, .Color { color: tone }) }
+            }
+            if c.foldable { v.describe(if open { ui.EXPANDED } else { 0 }, "Callout") }
+            if open && !c.body.is_empty() {
+                v.col("body", ui.Box { w: .Fixed(text_w), gap: 10.0 }) { mut v => draw_blocks(s, mut v, p.on(fill), c.body, text_w) }
+            }
+        }
+    }
+}
+
+priv fn capitalize(word: str) -> str {
+    if word.is_empty() || word.byte(0) < 'a' || word.byte(0) > 'z' { return word.clone() }
+    "${word[..1].upper()}${word[1..]}"
+}
+
+priv fn draw_list(s: Shell, mut v: ui.View<Msg>, p: Place, list: bm.doc.List, width: f32) {
+    let k = p.look
+    let last = list.start + list.items.len()
+    let mark_w: f32 = if list.ordered && last > 100 { 40.0 } else { 26.0 }
+    let line = body_text(k).size * body_text(k).lead
+    v.col("list", ui.Box { w: .Fixed(width), gap: if list.tight { 4.0 } else { 10.0 } }) { mut v =>
+        for i in 0..list.items.len() {
+            let item: view bm.doc.ListItem = list.items[i]
+            v.row_ix(i, ui.Box { w: .Fixed(width) }) { mut v =>
+                v.row("mark", ui.Box { w: .Fixed(mark_w), h: .Fixed(line), align: .Center }) { mut v =>
+                    if item.task is .Some(task) {
+                        draw_checkbox(mut v, p, task)
+                    } else {
+                        let style = v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(if list.ordered { 14.0 } else { 17.0 }, ui.FACE_REGULAR) })
+                        v.text("dot", if list.ordered { "${list.start + i}." } else { "•" }, style)
+                    }
+                }
+                let done = item.task is .Some(t) && t.checked
+                v.col("item", ui.Box { w: .Fixed(width - mark_w), gap: 6.0 }) { mut v =>
+                    for n in 0..item.blocks.len() {
+                        v.col_ix(n, ui.Box { w: .Fixed(width - mark_w) }) { mut v =>
+                            if done && item.blocks[n].kind is .Paragraph(inlines) {
+                                draw_inlines(s, mut v, p, "text", inlines, TextSpec { color: k.muted }, width - mark_w)
+                            } else {
+                                draw_block(s, mut v, p, item.blocks[n], width - mark_w)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The checkbox of an embedded note shows its state but does not react.
+priv fn draw_checkbox(mut v: ui.View<Msg>, p: Place, task: bm.doc.TaskItem) {
+    let k = p.look
+    let style = v.style(ui.Style {
+        bg: .Some(if task.checked { k.accent } else { p.bg })
+        border: .Some(if task.checked { k.accent } else { k.faint })
+        hover_border: if p.live { .Some(k.accent) } else { .None }
+        border_w: 1.5
+        radius: 4.0
+    })
+    v.row("check", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style }) { mut v =>
+        if p.live { v.on_click(.ToggleTask(task.offset)) }
+        if task.checked { v.system_symbol("tick", "checkmark", 12.0, 9.0, 3, .Color { color: k.on_accent }) }
+    }
+    v.describe_switch(task.checked)
+}
+
+priv fn draw_table(s: Shell, mut v: ui.View<Msg>, p: Place, t: bm.doc.Table, width: f32) {
+    let k = p.look
+    let n = t.headers.len()
+    if n == 0 { return }
+    let head = TextSpec { size: 14.0, face: ui.FACE_SEMIBOLD, color: k.text }
+    let body = TextSpec { size: 14.0, color: k.text }
+    let cols: Vec<f32> = []
+    let sum: f32 = 0.0
+    for c in 0..n {
+        let most = cell_width(s, mut v, p, t.headers[c], head)
+        for row in t.rows {
+            if c < row.len() {
+                let w = cell_width(s, mut v, p, row[c], body)
+                if w > most { most = w }
+            }
+        }
+        cols.push(most)
+        sum += most
+    }
+    if sum > width - 2.0 { fit_columns(mut cols, width - 2.0) }
+    let full: f32 = 2.0
+    for w in cols { full += w }
+    let frame = v.style(ui.Style { bg: .Some(k.border), radius: 6.0, clip_children: true })
+    // The frame color shows through the gaps and draws the grid.
+    v.col("table", ui.Box { w: .Fixed(full), gap: 1.0, pad: ui.Insets.all(1.0), style: frame }) { mut v =>
+        draw_row(s, mut v, p.on(wash(p.bg, k.text, 0.07)), 0, t.headers, t.alignments, cols, head)
+        for r in 0..t.rows.len() {
+            let fill = if r % 2 == 1 { wash(p.bg, k.text, 0.025) } else { p.bg }
+            draw_row(s, mut v, p.on(fill), r + 1, t.rows[r], t.alignments, cols, body)
+        }
+    }
+}
+
+priv const CELL_PAD: f32 = 12.0
+
+priv fn cell_width(s: Shell, mut v: ui.View<Msg>, p: Place, cell: bm.doc.TableCell, spec: TextSpec) -> f32 {
+    let bits: Vec<Bit> = []
+    collect_bits(s, p, cell.inlines, Ink {}, .None, mut bits)
+    let w = natural_width(s, mut v, bits, spec) + 2.0 * CELL_PAD + 2.0
+    if w < 48.0 { 48.0 } else { w }
+}
+
+/// Takes the missing width from the columns that are wider than an equal share.
+priv fn fit_columns(mut cols: Vec<f32>, room: f32) {
+    let share = room / cols.len().to_f32()
+    let narrow: f32 = 0.0
+    let wide: f32 = 0.0
+    for w in cols { if w <= share { narrow += w } else { wide += w } }
+    for i in 0..cols.len() {
+        if cols[i] > share { cols[i] = cols[i] * (room - narrow) / wide }
+    }
+}
+
+priv fn draw_row(s: Shell, mut v: ui.View<Msg>, p: Place, ix: u64, cells: Vec<bm.doc.TableCell>, aligns: Vec<bm.doc.Alignment>, cols: Vec<f32>, spec: TextSpec) {
+    let style = v.style(ui.Style { bg: .Some(p.bg) })
+    let full: f32 = 0.0
+    for w in cols { full += w }
+    v.row_ix(ix, ui.Box { w: .Fixed(full), style }) { mut v =>
+        for c in 0..cols.len() {
+            v.col_ix(c, ui.Box { w: .Fixed(cols[c]), pad: ui.Insets.xy(CELL_PAD, 6.0) }) { mut v =>
+                if c < cells.len() {
+                    let align: bm.doc.Alignment = if c < aligns.len() { aligns[c] } else { .None }
+                    draw_inlines(s, mut v, p, "cell", cells[c].inlines, TextSpec { align, ..spec }, cols[c] - 2.0 * CELL_PAD)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_embed(s: Shell, mut v: ui.View<Msg>, p: Place, link: bm.doc.LinkTarget, width: f32) {
+    let k = p.look
+    let label = link_label(link)
+    let go = Msg.Follow { from: p.rel.clone(), target: link.target.clone(), heading: link.heading.clone() }
+    let found: Option<str> = if link.target.is_empty() { .Some(p.rel.clone()) } else { s.ready.link(p.rel, link.target) }
+    let .Some(rel) = found else {
+        draw_file_card(mut v, p, "questionmark.square.dashed", label, "No file in the vault has this name.", .None, width)
+        return
+    }
+    if !is_note_path(rel) {
+        draw_file_card(mut v, p, "paperclip", label, rel, .None, width)
+        return
+    }
+    if p.trail.contains(rel) || p.trail.len() > MAX_EMBED_DEPTH {
+        draw_file_card(mut v, p, "arrow.triangle.2.circlepath", label, "Bloodmark does not show a note inside itself.", .Some(go), width)
+        return
+    }
+    if !(s.ready.embeds.get_view(rel) is .Some(.Some(_))) {
+        draw_file_card(mut v, p, "exclamationmark.triangle", label, "Bloodmark cannot read $rel.", .Some(go), width)
+        return
+    }
+    let fill = wash(p.bg, k.text, 0.03)
+    let card = v.style(ui.Style { bg: .Some(fill), radius: 8.0, border: .Some(k.border), border_w: 1.0 })
+    let trail = p.trail.clone()
+    trail.push(rel.clone())
+    let place = Place { look: k, bg: fill, rel: rel.clone(), live: false, trail }
+    let text_w = width - 32.0
+    v.col("embed", ui.Box { w: .Fixed(width), gap: 10.0, pad: ui.Insets.xy(16.0, 10.0), style: card }) { mut v =>
+        v.button_styled("open", "$label ↗", v.style(ui.Style { bg: .Some(fill), color: .Some(k.muted), hover_color: .Some(k.link), pad: ui.Insets.zero(), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) }), go.clone())
+        if s.ready.embeds.get_view(rel) is .Some(.Some(doc)) {
+            let (from, to) = section(doc, link.heading)
+            v.col("body", ui.Box { w: .Fixed(text_w), gap: 12.0 }) { mut v =>
+                if from == to { v.text("none", "The note has no such section.", v.style(ui.Style { color: .Some(k.faint) })) }
+                for i in from..to {
+                    v.col_ix(i, ui.Box { w: .Fixed(text_w) }) { mut v => draw_block(s, mut v, place, doc.blocks[i], text_w) }
+                }
+            }
+        }
+    }
+}
+
+/// The blocks of one section, or all blocks when there is no heading.
+pub fn section(doc: bm.doc.Doc, heading: Option<str>) -> (u64, u64) {
+    let n = doc.blocks.len()
+    let .Some(name) = heading else { return (0, n) }
+    let from = n
+    let depth: u64 = 0
+    for i in 0..n {
+        if doc.blocks[i].kind is .Heading { level, slug, inlines } {
+            if from < n && level <= depth { return (from, i) }
+            if from == n && (slug == name || plain_text(inlines).trim().lower() == name.trim().lower()) {
+                from = i
+                depth = level
+            }
+        }
+    }
+    (from, n)
+}
+
+priv fn draw_file_card(mut v: ui.View<Msg>, p: Place, symbol: str, title: str, detail: str, move act: Option<Msg>, width: f32) {
+    let k = p.look
+    let clickable = act.is_some()
+    let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.text, 0.04)), hover_bg: if clickable { .Some(wash(p.bg, k.text, 0.08)) } else { .None }, radius: 8.0, border: .Some(k.border), border_w: 1.0 })
+    v.row("file", ui.Box { w: .Fixed(width), gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 10.0), style: card }) { mut v =>
+        if act is .Some(msg) { v.on_click(msg.clone()) }
+        v.system_symbol("icon", symbol, 22.0, 17.0, 1, .Color { color: k.muted })
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("title", title, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) }))
+            v.text("detail", detail, v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) }))
+        }
+    }
+}

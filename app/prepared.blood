@@ -1,0 +1,126 @@
+/// Results that are too slow to compute in each frame: diagrams, code colors, formulas,
+/// resolved links and embedded notes. The key is the source, so one edit recomputes one block.
+namespace bm.app
+
+priv const MOST: u64 = 400
+priv const MOST_EMBEDS: u64 = 64
+/// The preview scales a diagram down when the pane is narrower.
+priv const DIAGRAM_WIDTH: f32 = 720.0
+
+pub struct Prepared {
+    pub mermaid: Map<str, bm.diagram.MermaidRender> = Map.new()
+    pub code: Map<str, Vec<bm.diagram.HighlightedLine>> = Map.new()
+    pub math: Map<str, bm.diagram.MathRender> = Map.new()
+    pub links: Map<str, Option<str>> = Map.new()
+    /// Parsed embedded notes by relative path. `.None` means that the file is not readable.
+    pub embeds: Map<str, Option<bm.doc.Doc>> = Map.new()
+    priv dark: bool = true
+    priv rel: str = ""
+}
+
+pub fn code_key(lang: str, code: str) -> str { "$lang\n$code" }
+pub fn math_key(tex: str, display: bool) -> str { if display { "D$tex" } else { "I$tex" } }
+pub fn link_key(from: str, target: str) -> str { "$from\n$target" }
+
+/// Drops everything that came from another file.
+pub fn Prepared.forget_notes(mut p: Prepared) {
+    p.links = Map.new()
+    p.embeds = Map.new()
+}
+
+pub fn Prepared.gather(mut p: Prepared, doc: bm.doc.Doc, vault: bm.vault.Vault, rel: str, dark: bool) needs { std.sys.Fs } {
+    if p.dark != dark || p.mermaid.len() + p.code.len() + p.math.len() > MOST {
+        p.mermaid = Map.new()
+        p.code = Map.new()
+        p.math = Map.new()
+        p.dark = dark
+    }
+    if p.rel != rel || p.links.len() > MOST {
+        p.forget_notes()
+        p.rel = rel.clone()
+    }
+    gather_blocks(mut p, doc.blocks, vault, rel)
+}
+
+pub fn Prepared.link(p: Prepared, from: str, target: str) -> Option<str> {
+    p.links.get_cloned(link_key(from, target)) ?? .None
+}
+
+priv fn Prepared.theme(p: Prepared) -> bm.diagram.DiagramTheme { if p.dark { .Dark } else { .Light } }
+
+priv fn gather_blocks(mut p: Prepared, blocks: Vec<bm.doc.Block>, vault: bm.vault.Vault, rel: str) needs { std.sys.Fs } {
+    for b in blocks {
+        match b.kind {
+            .Heading { inlines, .. } | .Paragraph(inlines) => gather_inlines(mut p, inlines, vault, rel)
+            .Quote(body) => gather_blocks(mut p, body, vault, rel)
+            .Callout(c) => {
+                gather_inlines(mut p, c.title, vault, rel)
+                gather_blocks(mut p, c.body, vault, rel)
+            }
+            .List(list) => for item in list.items { gather_blocks(mut p, item.blocks, vault, rel) }
+            .Table(t) => {
+                for cell in t.headers { gather_inlines(mut p, cell.inlines, vault, rel) }
+                for row in t.rows {
+                    for cell in row { gather_inlines(mut p, cell.inlines, vault, rel) }
+                }
+            }
+            .CodeBlock { lang, code } => {
+                let key = code_key(lang, code)
+                if !p.code.contains(key) {
+                    let lines = bm.diagram.highlight_code(lang, code, p.theme())
+                    p.code.insert(key, move lines)
+                }
+            }
+            .MermaidBlock(src) => {
+                if !p.mermaid.contains(src) {
+                    let scene = bm.diagram.layout_mermaid(src, p.theme(), DIAGRAM_WIDTH)
+                    p.mermaid.insert(src.clone(), move scene)
+                }
+            }
+            .MathBlock(tex) => gather_math(mut p, tex, true)
+            .EmbedBlock(link) => gather_embed(mut p, link, vault, rel)
+            .Rule => {}
+        }
+    }
+}
+
+priv fn gather_inlines(mut p: Prepared, inlines: Vec<bm.doc.Inline>, vault: bm.vault.Vault, rel: str) needs { std.sys.Fs } {
+    for x in inlines {
+        match x.kind {
+            .Em(kids) | .Strong(kids) | .Del(kids) | .Highlight(kids) => gather_inlines(mut p, kids, vault, rel)
+            .Link { children, .. } => gather_inlines(mut p, children, vault, rel)
+            .InlineMath(tex) => gather_math(mut p, tex, false)
+            .WikiLink(link) => gather_link(mut p, link, vault, rel)
+            .Embed(link) => gather_embed(mut p, link, vault, rel)
+            .Text(_) | .Code(_) | .Tag(_) | .Image { .. } | .Break { .. } => {}
+        }
+    }
+}
+
+priv fn gather_math(mut p: Prepared, tex: str, display: bool) {
+    let key = math_key(tex, display)
+    if p.math.contains(key) { return }
+    let drawn = bm.diagram.render_math(tex, display, p.theme())
+    p.math.insert(key, move drawn)
+}
+
+priv fn gather_link(mut p: Prepared, link: bm.doc.LinkTarget, vault: bm.vault.Vault, rel: str) {
+    let key = link_key(rel, link.target)
+    if p.links.contains(key) { return }
+    p.links.insert(key, bm.vault.resolve_wikilink(vault, rel, link.target))
+}
+
+priv fn gather_embed(mut p: Prepared, link: bm.doc.LinkTarget, vault: bm.vault.Vault, rel: str) needs { std.sys.Fs } {
+    gather_link(mut p, link, vault, rel)
+    let .Some(found) = p.link(rel, link.target) else { return }
+    if !is_note_path(found) || p.embeds.contains(found) || p.embeds.len() >= MOST_EMBEDS { return }
+    let loaded: Option<str> = try bm.vault.load_note(std.path.join(vault.root, found))
+    let .Some(text) = loaded else {
+        p.embeds.insert(found, .None)
+        return
+    }
+    let doc = bm.doc.parse(text)
+    // Insert the note before its own embeds, so a cycle stops here.
+    p.embeds.insert(found.clone(), .Some(doc.clone()))
+    gather_blocks(mut p, doc.blocks, vault, found)
+}

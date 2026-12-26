@@ -1,0 +1,570 @@
+/// The window state and its messages. `on` is the only function that changes the state.
+/// It reads and writes notes through `std.sys.Fs`, so a test can use a memory disk.
+namespace bm.app
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Edit, Split, Preview }
+
+@derive(Eq, Show)
+pub enum Msg {
+    SetMode(Mode)
+    CycleMode
+    FocusEditor
+    ToggleTheme
+    ToggleSidebar
+    ToggleFolder(str)
+    Open(str)
+    /// A click on a wikilink in the note `from`.
+    Follow { from: str, target: str, heading: Option<str> }
+    OpenUrl(str)
+    /// `TaskItem.offset` in the open note.
+    ToggleTask(u64)
+    ToggleFold { rel: str, at: u64, open: bool }
+    ToggleProperties
+    Edit { event: EditorEvent, grid: Grid }
+    Save
+    Poll
+    ReloadDisk
+    KeepMine
+    OpenSwitcher
+    CloseSwitcher
+    Query(str)
+    /// Moves the switcher selection down, or up when false.
+    Choose(bool)
+    Accept
+    StartNew
+    NameNew(str)
+    CreateNew
+    CancelNew
+    RequestClose
+    CancelClose
+    SaveAndQuit
+    DiscardAndQuit
+}
+
+/// What the disk has for an open note, compared with `Note.saved`.
+@derive(Eq, Show)
+pub enum Disk {
+    Same
+    /// Another program wrote this text while the note had unsaved edits.
+    Changed(str)
+    Removed
+}
+
+pub struct Note {
+    /// Relative to the vault. Empty for the built-in welcome text.
+    pub rel: str
+    pub editor: Editor
+    /// The text that the disk had at the last load or save.
+    pub saved: str
+    pub dirty: bool = false
+    pub disk: Disk = .Same
+}
+
+pub struct Switcher {
+    pub query: str = ""
+    pub hits: Vec<bm.vault.SwitchMatch> = []
+    pub at: u64 = 0
+}
+
+/// An open or closed callout that differs from its default. `at` is the callout offset.
+@derive(Eq)
+pub struct Fold {
+    pub rel: str
+    pub at: u64
+    pub open: bool
+}
+
+pub struct Shell {
+    pub mode: Mode = .Split
+    pub dark: bool = true
+    pub sidebar: bool = true
+    pub vault: bm.vault.Vault
+    pub note: Note
+    /// Notes with unsaved edits that are not on the screen.
+    pub parked: Vec<Note> = []
+    pub doc: bm.doc.Doc = bm.doc.Doc {}
+    pub words: u64 = 0
+    pub chars: u64 = 0
+    pub ready: Prepared = Prepared {}
+    pub folds: Vec<Fold> = []
+    pub closed_folders: Vec<str> = []
+    pub properties_open: bool = true
+    pub switcher: Option<Switcher> = .None
+    /// The name in the new note field.
+    pub naming: Option<str> = .None
+    /// One line of feedback under the panes.
+    pub status: str = ""
+    pub closing: bool = false
+    /// The block that the preview must scroll to after the next frame.
+    pub jump: Option<u64> = .None
+    pub jump_tries: u64 = 0
+    pub poll: bm.vault.PollState = bm.vault.PollState.new()
+}
+
+pub const WELCOME: str = """
+# Welcome to Bloodmark
+
+Bloodmark found no vault here. Start it with a folder of notes or with one note:
+
+```sh
+bloodmark ~/Notes
+bloodmark ~/Notes/today.md
+```
+
+You can edit this text, but Bloodmark cannot save it without a folder.
+"""
+
+const SWITCH_LIMIT: u64 = 12
+
+pub fn Note.new(rel: str, text: str) -> Note {
+    Note { rel: rel.clone(), editor: Editor.new(text), saved: text.clone() }
+}
+
+/// Dirty means that the disk does not have the text of the editor.
+priv fn Note.check(mut n: Note) { n.dirty = n.disk is .Removed || n.editor.text() != n.saved }
+
+pub fn Shell.new(move vault: bm.vault.Vault, move note: Note) -> Shell needs { std.sys.Fs } {
+    let s = Shell { vault, note }
+    s.reparse()
+    s
+}
+
+pub fn Shell.has_vault(s: Shell) -> bool { !s.vault.root.is_empty() }
+
+pub fn Shell.unsaved(s: Shell) -> u64 { s.parked.len() + (if s.note.dirty && s.has_vault() { 1 } else { 0 }) }
+
+pub fn Shell.is_unsaved(s: Shell, rel: str) -> bool {
+    (s.note.dirty && s.note.rel == rel) || s.parked.any({ n => n.rel == rel })
+}
+
+/// The open state of a callout.
+pub fn Shell.is_open(s: Shell, rel: str, at: u64, default_open: bool) -> bool {
+    for f in s.folds {
+        if f.at == at && f.rel == rel { return f.open }
+    }
+    default_open
+}
+
+/// Shows a parsed document in the preview.
+pub fn Shell.show_doc(mut s: Shell, move doc: bm.doc.Doc) needs { std.sys.Fs } {
+    s.doc = move doc
+    s.prepare()
+}
+
+pub fn Shell.prepare(mut s: Shell) needs { std.sys.Fs } { s.ready.gather(s.doc, s.vault, s.note.rel, s.dark) }
+
+pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Desk } {
+    match move msg {
+        .SetMode(mode) => {
+            s.mode = mode
+            s.focus_editor(mut cmds)
+        }
+        .FocusEditor => s.focus_editor(mut cmds)
+        .CycleMode => s.mode = match s.mode { .Edit => .Split, .Split => .Preview, .Preview => .Edit }
+        .ToggleTheme => {
+            s.dark = !s.dark
+            s.prepare()
+        }
+        .ToggleSidebar => s.sidebar = !s.sidebar
+        .ToggleFolder(rel) => {
+            if s.closed_folders.contains(rel) { s.closed_folders.retain { x => x != rel } } else { s.closed_folders.push(rel) }
+        }
+        .Open(rel) => {
+            s.switcher = .None
+            if s.open(rel) { s.focus_editor(mut cmds) }
+        }
+        .Follow { from, target, heading } => {
+            s.follow(from, target, heading)
+        }
+        .OpenUrl(url) => {
+            if !Desk.open_url(url) { s.status = "Bloodmark opens web and mail links only: $url" }
+        }
+        .ToggleTask(at) => s.toggle_task(at)
+        .ToggleFold { rel, at, open } => {
+            s.folds.retain { f => f.at != at || f.rel != rel }
+            s.folds.push(Fold { rel, at, open })
+        }
+        .ToggleProperties => s.properties_open = !s.properties_open
+        .Edit { event, grid } => s.edit(event, grid)
+        .Save => {
+            s.save()
+            s.focus_editor(mut cmds)
+        }
+        .Poll => s.poll_disk()
+        .ReloadDisk => {
+            if s.note.disk is .Changed(text) {
+                let fresh = text.clone()
+                let edits = s.note.editor.replace_text(fresh)
+                s.note.saved = fresh
+                s.note.disk = .Same
+                s.edited(edits)
+                s.status = "Reloaded from the disk. Undo brings your text back."
+            }
+            s.focus_editor(mut cmds)
+        }
+        .KeepMine => {
+            if s.note.disk is .Changed(text) {
+                s.note.saved = text.clone()
+                s.note.disk = .Same
+                s.note.check()
+            }
+            s.focus_editor(mut cmds)
+        }
+        .OpenSwitcher => {
+            s.switcher = .Some(Switcher { hits: bm.vault.quick_switch(s.vault, "", SWITCH_LIMIT) })
+            cmds.focus(switcher_field_id())
+        }
+        .CloseSwitcher => {
+            s.switcher = .None
+            s.focus_editor(mut cmds)
+        }
+        .Query(query) => {
+            let hits = bm.vault.quick_switch(s.vault, query, SWITCH_LIMIT)
+            s.switcher = .Some(Switcher { query, hits })
+        }
+        .Choose(down) => {
+            if s.switcher is .Some(w) && !w.hits.is_empty() {
+                let n = w.hits.len()
+                let next = if down { (w.at + 1) % n } else { (w.at + n - 1) % n }
+                s.switcher = .Some(Switcher { query: w.query.clone(), hits: w.hits.clone(), at: next })
+            }
+        }
+        .Accept => {
+            if s.switcher is .Some(w) && w.at < w.hits.len() { cmds.send(.Open(w.hits[w.at].rel.clone())) }
+        }
+        .StartNew => {
+            if s.has_vault() {
+                s.naming = .Some("")
+                s.sidebar = true
+                cmds.focus(new_field_id())
+            } else {
+                s.status = "Open a folder to create notes."
+            }
+        }
+        .NameNew(name) => s.naming = .Some(name)
+        .CreateNew => {
+            if s.naming is .Some(name) {
+                let typed = name.clone()
+                if s.create(typed) { s.focus_editor(mut cmds) }
+            }
+        }
+        .CancelNew => s.naming = .None
+        .RequestClose => {
+            if s.unsaved() == 0 { cmds.quit() } else { s.closing = true }
+        }
+        .CancelClose => s.closing = false
+        .SaveAndQuit => {
+            s.closing = false
+            if s.save_all() { cmds.quit() }
+        }
+        .DiscardAndQuit => cmds.quit()
+    }
+}
+
+/// A click on a control takes the focus. Give it back, so that typing continues.
+priv fn Shell.focus_editor(s: Shell, mut cmds: ui.Cmds<Msg>) {
+    if s.mode != .Preview { cmds.focus(editor_id()) }
+}
+
+priv fn Shell.reparse(mut s: Shell) needs { std.sys.Fs } {
+    let text = s.note.editor.text().to_owned()
+    let (words, chars) = count_text(text)
+    s.words = words
+    s.chars = chars
+    s.show_doc(bm.doc.parse(text))
+}
+
+/// Words are runs without white space. Characters are Unicode scalars without line breaks.
+pub fn count_text(text: str) -> (u64, u64) {
+    let words: u64 = 0
+    let chars: u64 = 0
+    let inside = false
+    for c in text.chars() {
+        let blank = std.text.is_whitespace(c)
+        if !blank && !inside { words += 1 }
+        inside = !blank
+        if c != '\n' && c != '\r' { chars += 1 }
+    }
+    (words, chars)
+}
+
+/// Updates everything that depends on the text after an edit.
+priv fn Shell.edited(mut s: Shell, edits: Vec<ui.doc.EditDelta>) needs { std.sys.Fs } {
+    if edits.is_empty() {
+        s.note.check()
+        return
+    }
+    for d in edits {
+        for f in mut s.folds {
+            if f.rel == s.note.rel { f.at = ui.doc.map_offset(f.at, d) }
+        }
+    }
+    s.status = ""
+    s.note.check()
+    s.reparse()
+}
+
+priv fn Shell.edit(mut s: Shell, event: EditorEvent, grid: Grid) needs { std.sys.Fs, Desk } {
+    if event is .Key { key, mods } {
+        let chord = ui.edit_key(key, mods)
+        if chord is .Copy | .Cut {
+            let text = s.note.editor.selected()
+            // Do not delete the selection when the clipboard did not take it.
+            if text.is_empty() || !Desk.write_clipboard(text) || chord is .Copy { return }
+            let edits = s.note.editor.insert("", false)
+            s.note.editor.reveal(grid)
+            s.edited(edits)
+            return
+        }
+        if chord is .Paste {
+            let .Some(text) = Desk.read_clipboard() else { return }
+            let edits = s.note.editor.insert(text, false)
+            s.note.editor.reveal(grid)
+            s.edited(edits)
+            return
+        }
+    }
+    let edits = s.note.editor.handle(event, grid)
+    if !edits.is_empty() { s.edited(edits) }
+}
+
+priv fn Shell.toggle_task(mut s: Shell, at: u64) needs { std.sys.Fs } {
+    let .Some(next) = bm.doc.toggle_task(s.note.editor.text(), at) else { return }
+    let edits = s.note.editor.replace_text(next)
+    s.edited(edits)
+}
+
+priv fn Shell.path_of(s: Shell, rel: str) -> str { std.path.join(s.vault.root, rel) }
+
+/// Shows a note. Unsaved edits of the old note stay in memory.
+pub fn Shell.open(mut s: Shell, rel: str) -> bool needs { std.sys.Fs } {
+    if rel == s.note.rel { return true }
+    if !is_note_path(rel) {
+        s.status = "Bloodmark opens Markdown notes only: $rel"
+        return false
+    }
+    let next: Option<Note> = .None
+    if s.parked.find_index({ n => n.rel == rel }) is .Some(ix) {
+        next = (try s.parked.swap_remove(ix)).ok()
+    } else {
+        let path = s.path_of(rel)
+        let loaded: Option<str> = try bm.vault.load_note(path)
+        if loaded is .Some(text) {
+            next = .Some(Note.new(rel, text))
+            s.poll.accept(path)
+        }
+    }
+    match move next {
+        .Some(note) => {
+            let old = std.mem.replace(mut s.note, move note)
+            if old.dirty && !old.rel.is_empty() { s.parked.push(move old) }
+            s.status = ""
+            s.sync_note()
+            s.reparse()
+            true
+        }
+        .None => {
+            s.status = "Bloodmark cannot read $rel."
+            false
+        }
+    }
+}
+
+priv fn Shell.follow(mut s: Shell, from: str, target: str, heading: Option<str>) needs { std.sys.Fs } {
+    if !target.is_empty() {
+        let .Some(rel) = bm.vault.resolve_wikilink(s.vault, from, target) else {
+            s.status = "No note has the name $target."
+            return
+        }
+        if !s.open(rel) { return }
+    }
+    if heading is .Some(h) {
+        for t in s.doc.toc {
+            if t.slug == h || t.text.trim().lower() == h.trim().lower() {
+                let at = t.span.start
+                s.note.editor.select(at, at)
+                s.note.editor.scroll = s.note.editor.row_of(at).to_f32() * LINE_H
+                s.jump = s.doc.blocks.find_index { b => b.span.start == at }
+                return
+            }
+        }
+        s.status = "The note has no heading $h."
+    }
+}
+
+/// Compares the open note with the disk. A clean note takes the new text. A note with
+/// unsaved edits keeps its text and shows the banner. Returns true when the text changed.
+priv fn Shell.sync_note(mut s: Shell) -> bool needs { std.sys.Fs } {
+    if s.note.rel.is_empty() { return false }
+    let path = s.path_of(s.note.rel)
+    let loaded: Option<str> = try bm.vault.load_note(path)
+    let changed = false
+    if loaded is .Some(text) {
+        s.note.disk = .Same
+        if text == s.note.editor.text() {
+            s.note.saved = text.clone()
+        } else if text != s.note.saved {
+            if s.note.dirty {
+                s.note.disk = .Changed(text.clone())
+            } else {
+                let edits = s.note.editor.replace_text(text)
+                s.note.saved = text.clone()
+                s.edited(edits)
+                changed = true
+            }
+        }
+    } else if !(std.sys.Fs.exists(path) ?? true) {
+        s.note.disk = .Removed
+        s.status = "Another program removed ${s.note.rel}. Save it to keep it."
+    }
+    s.note.check()
+    changed
+}
+
+priv fn Shell.poll_disk(mut s: Shell) needs { std.sys.Fs } {
+    if !s.has_vault() { return }
+    let paths: Vec<str> = [s.vault.root.clone()]
+    for e in s.vault.entries {
+        if e.is_dir { paths.push(s.path_of(e.rel)) }
+    }
+    let folders = paths.len()
+    if !s.note.rel.is_empty() { paths.push(s.path_of(s.note.rel)) }
+    for rel in s.ready.embeds.keys_view() { paths.push(s.path_of(rel)) }
+    let changes = bm.vault.poll_changed(mut s.poll, paths)
+    if changes.is_empty() { return }
+    let own = s.path_of(s.note.rel)
+    let rescan = false
+    let again = false
+    for c in changes {
+        if c.path == own {
+            let _ = s.sync_note()
+        } else if paths.find_index({ x => x == c.path }) is .Some(ix) && ix < folders {
+            rescan = true
+        } else {
+            again = true
+        }
+    }
+    if rescan { s.rescan() }
+    if again || rescan {
+        s.ready.forget_notes()
+        s.prepare()
+    }
+}
+
+priv fn Shell.rescan(mut s: Shell) needs { std.sys.Fs } {
+    let fresh = try bm.vault.scan_vault(s.vault.root)
+    match move fresh {
+        .Ok(vault) => s.vault = move vault
+        .Err(_) => s.status = "Bloodmark cannot read the folder ${s.vault.root}."
+    }
+}
+
+priv fn Shell.save(mut s: Shell) needs { std.sys.Fs } {
+    if s.note.rel.is_empty() {
+        s.status = if s.has_vault() { "Create a note first." } else { "Open a folder to save notes." }
+        return
+    }
+    if s.note.disk is .Changed(_) {
+        s.status = "The file changed on the disk. Reload it or keep your text first."
+        return
+    }
+    let path = s.path_of(s.note.rel)
+    if write_note(path, mut s.note) {
+        s.accept_write(path)
+        s.status = "Saved ${s.note.rel}."
+    } else if s.note.disk is .Changed(_) {
+        s.status = "The file changed on the disk. Reload it or keep your text first."
+    } else {
+        s.status = "Bloodmark cannot write ${s.note.rel}."
+    }
+}
+
+/// The atomic save also changes the folder, so accept both.
+priv fn Shell.accept_write(mut s: Shell, path: str) needs { std.sys.Fs } {
+    s.poll.accept(path)
+    s.poll.accept(std.path.parent(path) ?? s.vault.root.clone())
+}
+
+/// Saves every note with edits. Returns false when one of them stays unsaved.
+priv fn Shell.save_all(mut s: Shell) -> bool needs { std.sys.Fs } {
+    if s.note.dirty { s.save() }
+    let kept: Vec<Note> = []
+    let parked = std.mem.take(mut s.parked)
+    for note in move parked {
+        let path = s.path_of(note.rel)
+        if !(note.disk is .Changed(_)) && write_note(path, mut note) {
+            s.accept_write(path)
+        } else {
+            s.status = "Bloodmark did not save ${note.rel}, because the file changed or is not writable."
+            kept.push(move note)
+        }
+    }
+    s.parked = move kept
+    s.unsaved() == 0
+}
+
+/// Writes a note unless the disk has text that the user did not see.
+priv fn write_note(path: str, mut note: Note) -> bool needs { std.sys.Fs } {
+    let text = note.editor.text().to_owned()
+    let now: Option<str> = try bm.vault.load_note(path)
+    if now is .Some(t) {
+        if t != note.saved && t != text {
+            note.disk = .Changed(t.clone())
+            return false
+        }
+    } else if std.sys.Fs.exists(path) ?? true {
+        return false
+    }
+    if (try bm.vault.save_note(path, text)).is_err() { return false }
+    note.saved = text
+    note.disk = .Same
+    note.check()
+    true
+}
+
+/// Creates an empty note from the text of the new note field.
+priv fn Shell.create(mut s: Shell, typed: str) -> bool needs { std.sys.Fs } {
+    let .Some(rel) = new_note_path(typed) else {
+        s.status = "Use a name such as Ideas or Projects/Ideas."
+        return false
+    }
+    let path = s.path_of(rel)
+    if std.sys.Fs.exists(path) ?? true {
+        s.status = "The note $rel exists already."
+        return false
+    }
+    let parts = rel.split("/")
+    let title = parts[parts.len() - 1]
+    let text = "# ${title[..title.len() - 3]}\n\n"
+    let folder = std.path.parent(path) ?? s.vault.root.clone()
+    let made = (try std.sys.Fs.make_dir_all(folder)).is_ok()
+    if !made || (try bm.vault.save_note(path, text)).is_err() {
+        s.status = "Bloodmark cannot create $rel."
+        return false
+    }
+    s.naming = .None
+    s.rescan()
+    s.accept_write(path)
+    let opened = s.open(rel)
+    let end = s.note.editor.text().len()
+    s.note.editor.select(end, end)
+    opened
+}
+
+/// Turns a typed name into a path inside the vault. Refuses each name that can leave the
+/// vault or that the vault scan hides.
+pub fn new_note_path(typed: str) -> Option<str> {
+    let name = typed.trim()
+    if name.is_empty() || name.contains("\\") || name.contains(":") || name.contains("\0") { return .None }
+    let bare = if is_note_path(name) { name[..name.len() - 3].clone() } else { name }
+    let parts: Vec<str> = []
+    for part in bare.split("/") {
+        let clean = part.trim()
+        if clean.is_empty() || clean.starts_with(".") { return .None }
+        parts.push(clean)
+    }
+    .Some("${std.text.join(parts, "/")}.md")
+}
+
+pub fn is_note_path(rel: str) -> bool { rel.lower().ends_with(".md") }

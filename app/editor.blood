@@ -1,0 +1,468 @@
+/// The Markdown source editor: one committed document, a selection, and soft-wrapped rows.
+/// Every character sits on a monospace cell grid, so the caret, the selection and a click
+/// use the same arithmetic. This file does not draw and does not use the host.
+namespace bm.app
+
+pub const LINE_H: f32 = 20.0
+pub const GUTTER_W: f32 = 52.0
+pub const TEXT_TOP: f32 = 10.0
+priv const TEXT_RIGHT: f32 = 16.0
+priv const TAB_CELLS: u64 = 4
+priv const HISTORY: ui.doc.HistoryLimit = ui.doc.HistoryLimit { edits: 20_000, bytes: 33_554_432 }
+
+/// The size of the editor pane in the frame that received an input.
+@derive(Copy, Eq, Show)
+pub struct Grid {
+    pub cols: u64
+    pub height: f32
+    /// The width of one cell.
+    pub advance: f32
+}
+
+pub fn Grid.of(width: f32, height: f32, advance: f32) -> Grid {
+    let cell = if advance > 1.0 { advance } else { 8.0 }
+    let fit = ((width - GUTTER_W - TEXT_RIGHT) / cell).to_u64()
+    Grid { cols: if fit < 8 { 8 } else { fit }, height, advance: cell }
+}
+
+/// One line on the screen. A long source line has more than one row.
+@derive(Copy, Eq, Show)
+pub struct VisualRow {
+    /// The zero-based source line.
+    pub line: u64
+    pub start: u64
+    /// Does not include the line break.
+    pub end: u64
+    pub first: bool
+    pub last: bool
+}
+
+@derive(Eq, Show)
+pub enum EditorEvent {
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text(str)
+    /// Marked text from an input method. Empty text ends the composition.
+    Compose(str)
+    Press { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Scroll(f32)
+    Focus(bool)
+}
+
+/// Typed characters join one undo step until the caret moves or a new word starts.
+@derive(Copy, Eq)
+priv enum Run { None, Typing, Erasing }
+
+pub struct Editor {
+    priv doc: ui.doc.Document
+    pub sel: ui.doc.Selection = ui.doc.Selection {}
+    pub rows: Vec<VisualRow> = []
+    pub cols: u64 = 0
+    pub scroll: f32 = 0.0
+    pub focused: bool = false
+    pub compose: str = ""
+    /// The column that Up and Down keep.
+    priv goal: Option<u64> = .None
+    priv run: Run = .None
+    /// The number of document edits in each undo step.
+    priv undo_steps: Vec<u64> = []
+    priv redo_steps: Vec<u64> = []
+}
+
+pub fn Editor.new(text: str) -> Editor {
+    let e = Editor { doc: ui.doc.Document.new(text.clone(), HISTORY) }
+    e.relayout(80)
+    e
+}
+
+pub fn Editor.text(e: Editor) -> view str from { e } { e.doc.text() }
+pub fn Editor.line_count(e: Editor) -> u64 { e.doc.line_count() }
+
+/// The selected byte range in source order.
+pub fn Editor.range(e: Editor) -> (u64, u64) {
+    if e.sel.anchor < e.sel.caret { (e.sel.anchor, e.sel.caret) } else { (e.sel.caret, e.sel.anchor) }
+}
+
+pub fn Editor.selected(e: Editor) -> str {
+    let (lo, hi) = e.range()
+    e.doc.text()[lo..hi].clone()
+}
+
+pub fn Editor.select(mut e: Editor, anchor: u64, caret: u64) {
+    e.sel = ui.doc.Selection { anchor: ui.doc.boundary(e.doc.text(), anchor, .Before), caret: ui.doc.boundary(e.doc.text(), caret, .Before) }
+    e.run = .None
+    e.goal = .None
+}
+
+/// True when the editor uses this key. Other keys stay available for shortcuts and focus.
+pub fn editor_wants(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if ui.edit_key(key, mods) != .Pass { return true }
+    if mods.ctrl { return false }
+    match key {
+        .Up | .Down => true
+        .Enter | .Space | .PageUp | .PageDown => !mods.cmd
+        .Tab => !mods.cmd && !mods.shift && !mods.opt
+        _ => false
+    }
+}
+
+/// Applies one input. The caller handles copy, cut and paste, because they need the clipboard.
+/// Returns the edits, so the caller can move other byte offsets with them.
+pub fn Editor.handle(mut e: Editor, ev: EditorEvent, grid: Grid) -> Vec<ui.doc.EditDelta> {
+    if e.cols != grid.cols { e.relayout(grid.cols) }
+    let edits: Vec<ui.doc.EditDelta> = []
+    let follow = true
+    match ev {
+        .Key { key, mods } => edits = e.key(key, mods, grid)
+        .Text(text) => {
+            e.compose = ""
+            edits = e.insert(text, true)
+        }
+        .Compose(text) => e.compose = text.clone()
+        .Press { x, y, clicks, extend } => {
+            let at = e.hit(x, y, grid)
+            e.press(at, clicks, extend)
+        }
+        .Drag { x, y } => {
+            e.sel.caret = e.hit(x, y, grid)
+            e.goal = .None
+            e.run = .None
+        }
+        .Scroll(dy) => {
+            e.scroll += dy
+            follow = false
+        }
+        .Focus(on) => {
+            e.focused = on
+            if !on { e.compose = "" }
+            follow = false
+        }
+    }
+    if follow { e.reveal(grid) }
+    e.clamp_scroll(grid)
+    edits
+}
+
+/// Replaces the selection and puts the caret after `text`.
+pub fn Editor.insert(mut e: Editor, text: str, typed: bool) -> Vec<ui.doc.EditDelta> {
+    let (lo, hi) = e.range()
+    let joins = typed && e.run is .Typing && lo == hi && !text.is_empty() && !std.text.is_ascii_space(text.byte(0))
+    let out = e.splice(lo, hi, text, joins)
+    e.run = if typed && text != "\n" { .Typing } else { .None }
+    out
+}
+
+/// Changes one byte range and keeps the caret on the same text. The preview uses this
+/// for a checkbox.
+pub fn Editor.patch(mut e: Editor, lo: u64, hi: u64, text: str) -> Vec<ui.doc.EditDelta> {
+    let before = e.sel
+    let out = e.splice(lo, hi, text, false)
+    for d in out {
+        // An offset past the end of the text is possible when the text gets shorter.
+        let moved = ui.doc.remap_selection(before, d)
+        e.sel = ui.doc.Selection { anchor: ui.doc.boundary(e.doc.text(), moved.anchor, .Before), caret: ui.doc.boundary(e.doc.text(), moved.caret, .Before) }
+    }
+    e.run = .None
+    out
+}
+
+/// Changes the whole text with the smallest splice, so the caret and the history survive a
+/// reload from the disk.
+pub fn Editor.replace_text(mut e: Editor, text: str) -> Vec<ui.doc.EditDelta> {
+    let old = e.doc.to_str()
+    let most = if old.len() < text.len() { old.len() } else { text.len() }
+    let head: u64 = 0
+    while head < most && old.byte(head) == text.byte(head) { head += 1 }
+    head = ui.doc.boundary(old, head, .Before)
+    let tail: u64 = 0
+    while tail < most - head && old.byte(old.len() - 1 - tail) == text.byte(text.len() - 1 - tail) { tail += 1 }
+    let hi = ui.doc.boundary(old, old.len() - tail, .After)
+    tail = old.len() - hi
+    if head > hi || head > text.len() - tail { return e.patch(0, old.len(), text) }
+    e.patch(head, hi, text[head..text.len() - tail])
+}
+
+pub fn Editor.undo(mut e: Editor) -> Vec<ui.doc.EditDelta> {
+    let n = (try e.undo_steps.pop()).ok() ?? 0
+    let out = e.replay(.Undo, n)
+    if !out.is_empty() { e.redo_steps.push(out.len()) }
+    out
+}
+
+pub fn Editor.redo(mut e: Editor) -> Vec<ui.doc.EditDelta> {
+    let n = (try e.redo_steps.pop()).ok() ?? 0
+    let out = e.replay(.Redo, n)
+    if !out.is_empty() { e.undo_steps.push(out.len()) }
+    out
+}
+
+/// The byte offset below a point in the pane.
+pub fn Editor.hit(e: Editor, x: f32, y: f32, grid: Grid) -> u64 {
+    let down = y - TEXT_TOP + e.scroll
+    if down < 0.0 { return 0 }
+    let ix = (down / LINE_H).to_u64()
+    if ix >= e.rows.len() { return e.doc.len() }
+    let across = (x - GUTTER_W) / grid.advance + 0.5
+    e.at_col(ix, if across < 0.0 { 0 } else { across.to_u64() })
+}
+
+/// The row of an offset. An offset at a soft wrap belongs to the row that starts there.
+pub fn Editor.row_of(e: Editor, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = e.rows.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if e.rows[mid].start <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The cell column of an offset in its row.
+pub fn Editor.col_of(e: Editor, at: u64) -> u64 {
+    let row = e.rows[e.row_of(at)]
+    cells_between(e.doc.text(), row.start, if at < row.end { at } else { row.end })
+}
+
+/// The width of one grapheme cluster in cells.
+pub fn cluster_cells(text: str, at: u64, next: u64) -> u64 {
+    let b = text.byte(at)
+    if b == '\t' { return TAB_CELLS }
+    if b >= ' ' && b < 127 { return 1 }
+    let piece: view str = text[at..next]
+    std.text.grapheme_width(piece)
+}
+
+pub fn cells_between(text: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let at = from
+    while at < to {
+        let next = next_cluster(text, at)
+        n += cluster_cells(text, at, next)
+        at = next
+    }
+    n
+}
+
+/// Most source text is ASCII, and an ASCII byte before another one is a full cluster.
+pub fn next_cluster(text: str, at: u64) -> u64 {
+    if text.byte(at) < 128 && (at + 1 >= text.len() || (text.byte(at + 1) < 128 && text.byte(at) != '\r')) { return at + 1 }
+    std.text.next_grapheme(text, at)
+}
+
+/// Splits the text into rows of at most `cols` cells. A row breaks after a space when it can.
+/// Spaces at the end of a row do not start a new row.
+pub fn layout_rows(text: str, cols: u64) -> Vec<VisualRow> {
+    let out: Vec<VisualRow> = []
+    let line: u64 = 0
+    let from: u64 = 0
+    loop {
+        let stop = text.find_from("\n", from) ?? text.len()
+        let end = if stop > from && stop < text.len() && text.byte(stop - 1) == '\r' { stop - 1 } else { stop }
+        let start = from
+        let at = from
+        let col: u64 = 0
+        let space: Option<u64> = .None
+        while at < end {
+            let next = next_cluster(text, at)
+            let w = cluster_cells(text, at, next)
+            let blank = text.byte(at) == ' '
+            if !blank && col + w > cols && at > start {
+                let cut = if space is .Some(s) && s > start { s } else { at }
+                out.push(VisualRow { line, start, end: cut, first: start == from, last: false })
+                start = cut
+                at = cut
+                col = 0
+                space = .None
+                continue
+            }
+            col += w
+            at = next
+            if blank { space = .Some(next) }
+        }
+        out.push(VisualRow { line, start, end, first: start == from, last: true })
+        if stop >= text.len() { break }
+        from = stop + 1
+        line += 1
+    }
+    out
+}
+
+/// Moves the view the shortest distance that shows the caret.
+pub fn Editor.reveal(mut e: Editor, grid: Grid) {
+    let top = e.row_of(e.sel.caret).to_f32() * LINE_H
+    let room = grid.height - 2.0 * TEXT_TOP - LINE_H
+    if top < e.scroll { e.scroll = top }
+    if top > e.scroll + room { e.scroll = top - room }
+}
+
+priv fn Editor.clamp_scroll(mut e: Editor, grid: Grid) {
+    // The last row can move up to one third of the pane from the top.
+    let most = e.rows.len().to_f32() * LINE_H + 2.0 * TEXT_TOP - grid.height * 0.66
+    if e.scroll > most { e.scroll = most }
+    if e.scroll < 0.0 { e.scroll = 0.0 }
+}
+
+priv fn Editor.relayout(mut e: Editor, cols: u64) {
+    e.cols = cols
+    e.rows = layout_rows(e.doc.text(), cols)
+}
+
+priv fn Editor.splice(mut e: Editor, lo: u64, hi: u64, text: str, joins: bool) -> Vec<ui.doc.EditDelta> {
+    let edit = ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: lo, caret: hi }, text: text.clone() }
+    let .Some(d) = e.doc.apply(e.doc.rev(), edit) else { return [] }
+    let n = e.undo_steps.len()
+    if joins && n > 0 { e.undo_steps[n - 1] += 1 } else { e.undo_steps.push(1) }
+    e.redo_steps.clear()
+    e.land(d)
+    [d]
+}
+
+priv fn Editor.replay(mut e: Editor, edit: ui.doc.Edit, n: u64) -> Vec<ui.doc.EditDelta> {
+    let out: Vec<ui.doc.EditDelta> = []
+    for _ in 0..n {
+        let .Some(d) = e.doc.apply(e.doc.rev(), edit) else { break }
+        out.push(d)
+    }
+    if !out.is_empty() { e.land(out[out.len() - 1]) }
+    e.run = .None
+    out
+}
+
+priv fn Editor.land(mut e: Editor, d: ui.doc.EditDelta) {
+    let at = ui.doc.boundary(e.doc.text(), d.at + d.inserted_len, .After)
+    e.sel = ui.doc.Selection { anchor: at, caret: at }
+    e.goal = .None
+    e.relayout(e.cols)
+}
+
+priv fn Editor.press(mut e: Editor, at: u64, clicks: u32, extend: bool) {
+    let anchor = if extend { e.sel.anchor } else { at }
+    let caret = at
+    if clicks >= 2 && !extend {
+        let (lo, hi) = e.line_span(at)
+        if clicks == 2 {
+            let (a, b) = ui.edit_run(e.doc.text(), lo, hi - lo, at - lo)
+            anchor = lo + a
+            caret = lo + b
+        } else {
+            anchor = lo
+            caret = if hi < e.doc.len() { hi + 1 } else { hi }
+        }
+    }
+    e.select(anchor, caret)
+}
+
+priv fn Editor.key(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, grid: Grid) -> Vec<ui.doc.EditDelta> {
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => {
+            let (lo, hi) = e.range()
+            // A plain arrow first drops the selection at the side that it points to.
+            let to = if !extend && lo != hi && unit is .Grapheme {
+                if right { hi } else { lo }
+            } else {
+                e.step(e.sel.caret, right, unit, key is .Home | .End)
+            }
+            e.move_to(to, extend)
+        }
+        .Delete { unit, right } => {
+            let (lo, hi) = e.range()
+            if lo == hi {
+                let to = e.step(lo, right, unit, false)
+                // Delete to the start of a line that is already at its start joins the lines.
+                if to == lo { to = e.step(lo, right, .Grapheme, false) }
+                if to < lo { lo = to } else { hi = to }
+            }
+            if lo == hi { return [] }
+            let joins = e.run is .Erasing && unit is .Grapheme
+            let out = e.splice(lo, hi, "", joins)
+            e.run = .Erasing
+            return out
+        }
+        .SelectAll => e.select(0, e.doc.len())
+        .Undo => return e.undo()
+        .Redo => return e.redo()
+        .Copy | .Cut | .Paste => {}
+        .Pass => match key {
+            .Enter => return e.insert("\n", true)
+            .Space => return e.insert(" ", true)
+            .Tab => return e.insert("  ", false)
+            .Up | .Down => {
+                let down = key is .Down
+                if mods.cmd {
+                    e.move_to(if down { e.doc.len() } else { 0 }, mods.shift)
+                } else {
+                    e.vertical(1, down, mods.shift)
+                }
+            }
+            .PageUp | .PageDown => {
+                let page = (grid.height / LINE_H).to_u64()
+                e.vertical(if page > 2 { page - 2 } else { 1 }, key is .PageDown, mods.shift)
+            }
+            _ => {}
+        }
+    }
+    []
+}
+
+priv fn Editor.move_to(mut e: Editor, to: u64, extend: bool) {
+    e.sel = ui.doc.Selection { anchor: if extend { e.sel.anchor } else { to }, caret: to }
+    e.run = .None
+    e.goal = .None
+}
+
+priv fn Editor.vertical(mut e: Editor, by: u64, down: bool, extend: bool) {
+    let row = e.row_of(e.sel.caret)
+    let col = e.goal ?? e.col_of(e.sel.caret)
+    let to = if down {
+        if row + by < e.rows.len() { e.at_col(row + by, col) } else { e.doc.len() }
+    } else if row >= by {
+        e.at_col(row - by, col)
+    } else {
+        0
+    }
+    e.move_to(to, extend)
+    e.goal = .Some(col)
+}
+
+/// The offset nearest to a cell column in a row.
+priv fn Editor.at_col(e: Editor, ix: u64, col: u64) -> u64 {
+    let row = e.rows[ix]
+    let text = e.doc.text()
+    let at = row.start
+    let n: u64 = 0
+    while at < row.end {
+        let next = next_cluster(text, at)
+        let w = cluster_cells(text, at, next)
+        // The end of a wrapped row is the start of the next row, so stay before it.
+        if n + w > col || (!row.last && next >= row.end) { break }
+        n += w
+        at = next
+    }
+    at
+}
+
+/// The source line around `at`, without its line break.
+priv fn Editor.line_span(e: Editor, at: u64) -> (u64, u64) {
+    let row = e.row_of(at)
+    let lo = row
+    while !e.rows[lo].first { lo -= 1 }
+    let hi = row
+    while !e.rows[hi].last { hi += 1 }
+    (e.rows[lo].start, e.rows[hi].end)
+}
+
+priv fn Editor.step(e: Editor, from: u64, right: bool, unit: ui.CaretUnit, by_row: bool) -> u64 {
+    let text = e.doc.text()
+    if by_row {
+        let row = e.rows[e.row_of(from)]
+        if !right { return row.start }
+        return if row.last { row.end } else { std.text.prev_grapheme(text, row.end) }
+    }
+    let (lo, hi) = e.line_span(from)
+    let at = if from > hi { hi } else { from }
+    if !(unit is .Line) {
+        if right && at == hi { return if hi < text.len() { std.text.next_grapheme(text, hi) } else { hi } }
+        if !right && at == lo { return if lo > 0 { std.text.prev_grapheme(text, lo) } else { 0 } }
+    }
+    lo + ui.edit_step(text, lo, hi - lo, at - lo, right, unit)
+}
