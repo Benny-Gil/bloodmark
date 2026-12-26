@@ -2,13 +2,14 @@
 namespace bm.doc
 
 priv fn frontmatter(src: str) -> Option<Frontmatter> {
-    if !src.starts_with("---\n") { return .None }
-    let at: u64 = 4
+    let open = fence_open_len(src)
+    if open == 0 { return .None }
+    let at: u64 = open
     while at < src.len() {
         let end = line_end(src, at)
         let line: view str = src[at..end]
         if line.trim() == "---" {
-            let raw = src[4..at].clone()
+            let raw = src[open..at].clone()
             let span = Span { start: 0, end }
             return .Some(try {
                 let properties = read_properties(raw)?
@@ -17,9 +18,15 @@ priv fn frontmatter(src: str) -> Option<Frontmatter> {
                 yaml.Error { .. } => Frontmatter { span, raw: raw.clone(), properties: [], error: .Some("The frontmatter is not valid YAML.") }
             })
         }
-        at = end + 1
+        at = next_line(src, end)
     }
     .None
+}
+
+priv fn fence_open_len(src: str) -> u64 {
+    if src.starts_with("---\r\n") { return 5 }
+    if src.starts_with("---\n") { return 4 }
+    0
 }
 
 priv fn read_properties(raw: str) -> Vec<Property> fails { yaml.Error } {
@@ -51,4 +58,35 @@ priv fn property_value(tree: yaml.Doc, id: yaml.NodeId) -> PropertyValue {
     let text = tree.as_str(id) ?? ""
     if tree.as_f64(id) is .Some(_) { return .Number(text) }
     .Text(text)
+}
+
+priv fn body_start(src: str, fm: Frontmatter) -> u64 {
+    let at = fm.span.end
+    next_line(src, at)
+}
+
+priv fn collect_frontmatter_tags(fm: Frontmatter, mut tags: Vec<str>) {
+    for prop in fm.properties {
+        if prop.key.lower() != "tags" && prop.key.lower() != "tag" { continue }
+        match prop.value {
+            .List(items) => {
+                for item in items { add_tag(mut tags, strip_hash(item)) }
+            }
+            .Text(text) => {
+                for part in text.split(",") { add_tag(mut tags, strip_hash(part.trim())) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn strip_hash(name: str) -> str {
+    let t = name.trim()
+    if t.starts_with("#") { t[1..].clone() } else { t.clone() }
+}
+
+priv fn add_tag(mut tags: Vec<str>, name: str) {
+    if name.is_empty() { return }
+    if tags.contains(name) { return }
+    tags.push(name.clone())
 }

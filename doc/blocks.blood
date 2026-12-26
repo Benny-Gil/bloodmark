@@ -1,0 +1,442 @@
+/// Builds the `Doc` block tree from `md` GFM events, then applies Obsidian
+/// callouts, math, mermaid and embed passes.
+namespace bm.doc
+
+@derive(Copy, Eq)
+priv enum FrameKind { Root, Quote, Callout, List, Item }
+
+priv struct Frame {
+    kind: FrameKind
+    blocks: Vec<Block> = []
+    items: Vec<ListItem> = []
+    ordered: bool = false
+    start: u64 = 1
+    tight: bool = true
+    span: Span = Span { start: 0, end: 0 }
+    task: Option<TaskItem> = .None
+    callout_kind: str = ""
+    callout_title: Vec<Inline> = []
+    foldable: bool = false
+    default_open: bool = true
+    saw_head: bool = false
+}
+
+priv fn read_body(src: str, scan: str, origin: u64, mut doc: Doc, mut slugs: Vec<str>) {
+    let body = slice_str(scan, origin, scan.len())
+    md.parse_events(body, .Gfm) { batch, mut inlines =>
+        walk_batch(src, origin, batch, mut inlines, mut doc, mut slugs)
+    }
+}
+
+priv fn walk_batch(src: str, origin: u64, batch: md.Batch, mut inlines: md.Inlines, mut doc: Doc, mut slugs: Vec<str>) {
+    let frames: Vec<Frame> = [Frame { kind: .Root }]
+    let i: u64 = 0
+    while i < batch.events.len() {
+        take_event(src, origin, batch, mut inlines, i, mut frames, mut doc, mut slugs)
+        i += 1
+    }
+    while frames.len() > 1 { close_frame(mut frames) }
+    if frames.len() == 1 {
+        for block in frames[0].blocks { doc.blocks.push(block.clone()) }
+    }
+}
+
+priv fn take_event(src: str, origin: u64, batch: md.Batch, mut inlines: md.Inlines, i: u64, mut frames: Vec<Frame>, mut doc: Doc, mut slugs: Vec<str>) {
+    let span = map_span(batch.sources[i], origin)
+    match batch.events[i] {
+        .Quote(count) => {
+            let n: u64 = 0
+            while n < count {
+                frames.push(Frame { kind: .Quote, span })
+                n += 1
+            }
+        }
+        .EndQuote(count) => {
+            let n: u64 = 0
+            while n < count {
+                close_frame(mut frames)
+                n += 1
+            }
+        }
+        .Item { kind, position, task } => open_item(src, span, kind, position, task, mut frames)
+        .EndItem => close_item(mut frames)
+        .EndList { count, .. } => {
+            let n: u64 = 0
+            while n < count {
+                close_item(mut frames)
+                close_frame(mut frames)
+                n += 1
+            }
+        }
+        .Heading { level, text } => {
+            let block = make_heading(src, origin, batch, level, text, span, mut doc, mut slugs)
+            push_block(mut frames, block)
+        }
+        .Para { text, .. } => {
+            let block = make_para(src, origin, batch, text, span, mut doc.tags)
+            push_block(mut frames, block)
+        }
+        .Rule => push_block(mut frames, Block { span, kind: .Rule })
+        .Code { info, text } => {
+            let block = make_code(batch, info, text, span)
+            push_block(mut frames, block)
+        }
+        .Raw(text) => {
+            let raw = bytes_text(text.slice(batch.text))
+            let parsed = parse_inlines(src, span.start, span.end, mut doc.tags)
+            let kind: BlockKind = if parsed.is_empty() { .Paragraph([Inline { span, kind: .Text(raw) }]) } else { .Paragraph(parsed) }
+            push_block(mut frames, Block { span, kind })
+        }
+        .Table { text, layout } => {
+            let block = make_table(src, origin, batch, mut inlines, text, layout, span, mut doc.tags)
+            push_block(mut frames, block)
+        }
+    }
+}
+
+priv fn open_item(src: str, span: Span, kind: md.ListKind, position: md.ItemPosition, task: md.TaskState, mut frames: Vec<Frame>) {
+    if frames.len() == 0 { return }
+    let top = frames[frames.len() - 1].kind
+    if top is .Item { frames.push(new_list(kind, position, span)) }
+    else if !(top is .List) { frames.push(new_list(kind, position, span)) }
+    let task_item = task_from(src, span, task)
+    frames.push(Frame { kind: .Item, span, task: task_item })
+}
+
+priv fn new_list(kind: md.ListKind, position: md.ItemPosition, span: Span) -> Frame {
+    let ordered = kind is .Ordered(_)
+    let start = match kind {
+        .Ordered(n) => n
+        .Bullet => 1
+    }
+    let tight = match position {
+        .First(fit) => fit is .Tight
+        .Next => true
+    }
+    Frame { kind: .List, ordered, start, tight, span }
+}
+
+priv fn task_from(src: str, span: Span, task: md.TaskState) -> Option<TaskItem> {
+    if task is .None { return .None }
+    let at = span.start
+    let end = if span.end > src.len() { src.len() } else { span.end }
+    while at + 2 < end {
+        if src.byte(at) == '[' && src.byte(at + 2) == ']' {
+            let mark = src.byte(at + 1)
+            if mark == ' ' || mark == 'x' || mark == 'X' {
+                return .Some(TaskItem { checked: mark != ' ', offset: at + 1 })
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn close_item(mut frames: Vec<Frame>) {
+    if frames.len() == 0 { return }
+    if frames[frames.len() - 1].kind is .Item { close_frame(mut frames) }
+}
+
+priv fn close_frame(mut frames: Vec<Frame>) {
+    if frames.len() < 2 { return }
+    let frame = frames.pop() ?? Frame { kind: .Root }
+    if frame.kind is .Item {
+        attach_item(mut frames, move frame)
+        return
+    }
+    let block = frame_block(move frame)
+    if block is .Some(b) { push_block(mut frames, move b) }
+}
+
+priv fn attach_item(mut frames: Vec<Frame>, move frame: Frame) {
+    if frames.len() == 0 { return }
+    let last = frames.len() - 1
+    if frames[last].kind is .List {
+        frames[last].items.push(ListItem { span: frame.span, task: frame.task, blocks: frame.blocks })
+    }
+}
+
+priv fn frame_block(move frame: Frame) -> Option<Block> {
+    match frame.kind {
+        .Root => .None
+        .Quote => .Some(Block { span: frame.span, kind: .Quote(frame.blocks) })
+        .Callout => .Some(Block {
+            span: frame.span,
+            kind: .Callout(Callout {
+                kind: frame.callout_kind,
+                title: frame.callout_title,
+                foldable: frame.foldable,
+                default_open: frame.default_open,
+                body: frame.blocks
+            })
+        })
+        .List => .Some(Block { span: frame.span, kind: .List(List { ordered: frame.ordered, start: frame.start, tight: frame.tight, items: frame.items }) })
+        .Item => .None
+    }
+}
+
+priv fn push_block(mut frames: Vec<Frame>, move block: Block) {
+    if frames.len() == 0 { return }
+    let last = frames.len() - 1
+    if frames[last].kind is .Item {
+        frames[last].blocks.push(move block)
+        return
+    }
+    if frames[last].kind is .Quote && !frames[last].saw_head {
+        frames[last].saw_head = true
+        let frame = frames[last].clone()
+        if try_callout(block, mut frame) {
+            frames[last] = frame
+            return
+        }
+    }
+    frames[last].blocks.push(move block)
+}
+
+priv fn try_callout(block: Block, mut frame: Frame) -> bool {
+    match block.kind {
+        .Paragraph(inlines) => finish_callout(block.span, inlines, mut frame)
+        _ => false
+    }
+}
+
+priv fn finish_callout(span: Span, inlines: Vec<Inline>, mut frame: Frame) -> bool {
+    let text = first_line_text(inlines)
+    let parsed = parse_callout_head(text)
+    let .Some(head) = parsed else { return false }
+    frame.kind = .Callout
+    frame.callout_kind = head.kind
+    frame.callout_title = head.title
+    frame.foldable = head.foldable
+    frame.default_open = head.default_open
+    let rest = drop_first_line(inlines)
+    if !rest.is_empty() {
+        frame.blocks.push(Block { span, kind: .Paragraph(rest) })
+    }
+    true
+}
+
+priv struct CalloutHead {
+    kind: str
+    title: Vec<Inline>
+    foldable: bool
+    default_open: bool
+}
+
+priv fn first_line_text(inlines: Vec<Inline>) -> str {
+    let out = ""
+    for item in inlines {
+        if item.kind is .Break(_) { break }
+        if item.kind is .Text(t) { out.push(t) }
+        else if item.kind is .Code(t) { out.push(t) }
+    }
+    out
+}
+
+priv fn parse_callout_head(text: str) -> Option<CalloutHead> {
+    let t = text.trim()
+    if !t.starts_with("[!") { return .None }
+    let .Some(close) = (try t.find("]")).ok() else { return .None }
+    if close < 3 { return .None }
+    let kind = t[2..close].lower()
+    if kind.is_empty() { return .None }
+    let rest = t[close + 1..].trim()
+    let foldable = false
+    let default_open = true
+    let title_text = rest.clone()
+    if rest.starts_with("+") {
+        foldable = true
+        default_open = true
+        title_text = rest[1..].trim()
+    } else if rest.starts_with("-") {
+        foldable = true
+        default_open = false
+        title_text = rest[1..].trim()
+    }
+    let title: Vec<Inline> = []
+    if !title_text.is_empty() {
+        title.push(Inline { span: Span { start: 0, end: title_text.len() }, kind: .Text(title_text.clone()) })
+    }
+    .Some(CalloutHead { kind, title, foldable, default_open })
+}
+
+priv fn drop_first_line(inlines: Vec<Inline>) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    let seen = false
+    for item in inlines {
+        if !seen {
+            if item.kind is .Break(_) { seen = true }
+            continue
+        }
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn make_heading(src: str, origin: u64, batch: md.Batch, level: u64, text: md.Span, span: Span, mut doc: Doc, mut slugs: Vec<str>) -> Block {
+    let mapped = map_span(batch.source_span(text), origin)
+    let from = if mapped.start < src.len() { mapped.start } else { span.start }
+    let to = if mapped.end <= src.len() { mapped.end } else { span.end }
+    let inlines = parse_inlines(src, from, to, mut doc.tags)
+    let plain = plain_text(inlines)
+    let slug = unique_slug(slugify(plain), mut slugs)
+    doc.toc.push(TocEntry { level, text: plain, slug: slug.clone(), span })
+    Block { span, kind: .Heading { level, slug, inlines } }
+}
+
+priv fn make_para(src: str, origin: u64, batch: md.Batch, text: md.Span, span: Span, mut tags: Vec<str>) -> Block {
+    let mapped = map_span(batch.source_span(text), origin)
+    let from = mapped.start
+    let to = mapped.end
+    let raw = slice_str(src, span.start, span.end)
+    if let_math_block(raw) is .Some(tex) {
+        return Block { span, kind: .MathBlock(tex) }
+    }
+    let inlines = parse_inlines(src, from, to, mut tags)
+    if let_embed_only(inlines) is .Some(target) {
+        return Block { span, kind: .EmbedBlock(target) }
+    }
+    Block { span, kind: .Paragraph(inlines) }
+}
+
+priv fn let_math_block(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.starts_with("$$") && t.ends_with("$$") && t.len() >= 4 {
+        let inner = t[2..t.len() - 2].trim()
+        return .Some(inner.clone())
+    }
+    .None
+}
+
+priv fn let_embed_only(inlines: Vec<Inline>) -> Option<LinkTarget> {
+    if inlines.len() != 1 { return .None }
+    if inlines[0].kind is .Embed(target) { .Some(target.clone()) } else { .None }
+}
+
+priv fn make_code(batch: md.Batch, info: md.Span, text: md.Span, span: Span) -> Block {
+    let lang = bytes_text(info.slice(batch.text)).trim().lower()
+    let code = bytes_text(text.slice(batch.text))
+    let first = lang.split(" ").get_cloned(0) ?? lang.clone()
+    if first == "mermaid" { return Block { span, kind: .MermaidBlock(code) } }
+    if first == "math" || first == "latex" { return Block { span, kind: .MathBlock(code) } }
+    Block { span, kind: .CodeBlock { lang: first, code } }
+}
+
+priv fn make_table(src: str, origin: u64, batch: md.Batch, mut inlines: md.Inlines, text: md.Span, layout: md.TableLayout, span: Span, mut tags: Vec<str>) -> Block {
+    let table = text.slice(batch.text)
+    let alignments: Vec<Alignment> = []
+    let headers: Vec<TableCell> = []
+    for col_index in layout.start..layout.end {
+        if col_index >= batch.columns.len() { break }
+        let col = batch.columns[col_index]
+        alignments.push(map_align(col.align))
+        headers.push(cell_from(src, span, col.cell.slice(table), mut tags))
+    }
+    let rows: Vec<Vec<TableCell>> = []
+    let at = layout.body
+    while at < table.len() {
+        let newline = std.bytes.find_byte(table, at, table.len(), '\n')
+        let row = table[at..newline]
+        let spans: Vec<md.Span> = []
+        md.split_table_row(row, mut spans)
+        let cells: Vec<TableCell> = []
+        let c: u64 = 0
+        while c < headers.len() {
+            if c < spans.len() { cells.push(cell_from(src, span, spans[c].slice(row), mut tags)) }
+            else { cells.push(TableCell { span, inlines: [] }) }
+            c += 1
+        }
+        rows.push(cells)
+        at = if newline < table.len() { newline + 1 } else { table.len() }
+    }
+    let _ = origin
+    let _ = inlines
+    Block { span, kind: .Table(Table { alignments, headers, rows }) }
+}
+
+priv fn cell_from(src: str, table_span: Span, cell: [u8], mut tags: Vec<str>) -> TableCell {
+    let text = bytes_text(cell).trim()
+    let found = find_in_span(src, table_span, text)
+    let span = if found is .Some(at) { Span { start: at, end: at + text.len() } } else { table_span }
+    let inlines = if found is .Some(at) { parse_inlines(src, at, at + text.len(), mut tags) } else { parse_inlines_owned(text, mut tags) }
+    TableCell { span, inlines }
+}
+
+priv fn parse_inlines_owned(text: str, mut tags: Vec<str>) -> Vec<Inline> {
+    parse_inlines(text, 0, text.len(), mut tags)
+}
+
+priv fn find_in_span(src: str, span: Span, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .None }
+    let at = span.start
+    let end = if span.end > src.len() { src.len() } else { span.end }
+    while at + needle.len() <= end {
+        if src.is_char_boundary(at) && slice_str(src, at, at + needle.len()) == needle { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn map_align(align: md.Align) -> Alignment {
+    match align {
+        .Left => .Left
+        .Center => .Center
+        .Right => .Right
+        .None => .None
+    }
+}
+
+priv fn plain_text(inlines: Vec<Inline>) -> str {
+    let out = ""
+    for item in inlines {
+        match item.kind {
+            .Text(t) | .Code(t) | .Tag(t) | .InlineMath(t) => out.push(t)
+            .Em(xs) | .Strong(xs) | .Del(xs) | .Highlight(xs) => out.push(plain_text(xs))
+            .Link { children, .. } => out.push(plain_text(children))
+            .WikiLink(t) | .Embed(t) => out.push(t.alias ?? t.target.clone())
+            .Image { alt, .. } => out.push(alt)
+            .Break(_) => out.push(" ")
+        }
+    }
+    out
+}
+
+priv fn slugify(text: str) -> str {
+    let lower = text.lower()
+    let out = ""
+    let dash = false
+    let i: u64 = 0
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if is_ascii_alnum(b) || b >= 128 {
+            let next = next_char(lower, i, lower.len())
+            out.push(slice_str(lower, i, next))
+            dash = false
+            i = next
+            continue
+        }
+        if !dash && !out.is_empty() {
+            out.push("-")
+            dash = true
+        }
+        i += 1
+    }
+    if out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out.is_empty() { "section" } else { out }
+}
+
+priv fn unique_slug(base: str, mut slugs: Vec<str>) -> str {
+    if !slugs.contains(base) {
+        slugs.push(base.clone())
+        return base.clone()
+    }
+    let n: u64 = 1
+    loop {
+        let cand = "$base-$n"
+        if !slugs.contains(cand) {
+            slugs.push(cand.clone())
+            return cand
+        }
+        n += 1
+    }
+}

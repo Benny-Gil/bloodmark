@@ -1,0 +1,534 @@
+/// Inline parser for GFM and Obsidian. Spans are original-source byte ranges.
+/// Comments and code spans do not start nested Obsidian constructs.
+namespace bm.doc
+
+priv fn parse_inlines(src: str, from: u64, to: u64, mut tags: Vec<str>) -> Vec<Inline> {
+    let stop = if to > src.len() { src.len() } else { to }
+    let at = from
+    parse_until(src, mut at, stop, 0, mut tags)
+}
+
+priv fn parse_until(src: str, mut at: u64, end: u64, closer: u8, mut tags: Vec<str>) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    let text_start = at
+    let text = ""
+    while at < end {
+        at = skip_comment(src, at, end)
+        if at >= end { break }
+        if closer != 0 && at_closer(src, at, end, closer) { break }
+        if src.byte(at) == '\n' {
+            let hard = text_hard_break(text)
+            if hard { trim_break_spaces(mut text) }
+            if !text.is_empty() {
+                out.push(Inline { span: Span { start: text_start, end: at }, kind: .Text(text.clone()) })
+                text = ""
+            }
+            let br_start = at
+            at += 1
+            at = skip_line_prefix(src, at, end)
+            out.push(Inline { span: Span { start: br_start, end: at }, kind: .Break { hard } })
+            text_start = at
+            continue
+        }
+        if src.byte(at) == '\\' && at + 1 < end {
+            if !text.is_empty() {
+                out.push(Inline { span: Span { start: text_start, end: at }, kind: .Text(text.clone()) })
+                text = ""
+            }
+            let ch = slice_str(src, at + 1, at + 2)
+            out.push(Inline { span: Span { start: at, end: at + 2 }, kind: .Text(ch) })
+            at += 2
+            text_start = at
+            continue
+        }
+        if src.byte(at) == '`' {
+            if read_code(src, at, end) is .Some(code) {
+                flush_pending(src, mut text_start, at, mut text, mut out)
+                out.push(code.inline)
+                at = code.next
+                text_start = at
+                continue
+            }
+        }
+        if src.byte(at) == '!' && at + 2 < end && src.byte(at + 1) == '[' && src.byte(at + 2) == '[' {
+            if read_wiki(src, at, end, true) is .Some(embed) {
+                flush_pending(src, mut text_start, at, mut text, mut out)
+                out.push(embed.inline)
+                at = embed.next
+                text_start = at
+                continue
+            }
+        }
+        if src.byte(at) == '[' && at + 1 < end && src.byte(at + 1) == '[' {
+            if read_wiki(src, at, end, false) is .Some(wiki) {
+                flush_pending(src, mut text_start, at, mut text, mut out)
+                out.push(wiki.inline)
+                at = wiki.next
+                text_start = at
+                continue
+            }
+        }
+        if src.byte(at) == '!' && at + 1 < end && src.byte(at + 1) == '[' {
+            if read_image(src, at, end) is .Some(img) {
+                flush_pending(src, mut text_start, at, mut text, mut out)
+                out.push(img.inline)
+                at = img.next
+                text_start = at
+                continue
+            }
+        }
+        if src.byte(at) == '[' {
+            if read_link(src, at, end, mut tags) is .Some(link) {
+                flush_pending(src, mut text_start, at, mut text, mut out)
+                out.push(link.inline)
+                at = link.next
+                text_start = at
+                continue
+            }
+        }
+        if src.byte(at) == '<' {
+            if read_autolink(src, at, end) is .Some(auto) {
+                flush_pending(src, mut text_start, at, mut text, mut out)
+                out.push(auto.inline)
+                at = auto.next
+                text_start = at
+                continue
+            }
+        }
+        if read_bare_autolink(src, at, end) is .Some(auto) {
+            flush_pending(src, mut text_start, at, mut text, mut out)
+            out.push(auto.inline)
+            at = auto.next
+            text_start = at
+            continue
+        }
+        if src.byte(at) == '$' {
+            if read_inline_math(src, at, end) is .Some(math) {
+                flush_pending(src, mut text_start, at, mut text, mut out)
+                out.push(math.inline)
+                at = math.next
+                text_start = at
+                continue
+            }
+        }
+        if src.byte(at) == '#' {
+            if read_tag(src, at, end) is .Some(tag) {
+                flush_pending(src, mut text_start, at, mut text, mut out)
+                add_tag(mut tags, tag.name)
+                out.push(tag.inline)
+                at = tag.next
+                text_start = at
+                continue
+            }
+        }
+        if read_wrap(src, at, end, mut tags) is .Some(wrapped) {
+            flush_pending(src, mut text_start, at, mut text, mut out)
+            out.push(wrapped.inline)
+            at = wrapped.next
+            text_start = at
+            continue
+        }
+        text.push(slice_str(src, at, next_char(src, at, end)))
+        at = next_char(src, at, end)
+    }
+    flush_pending(src, mut text_start, at, mut text, mut out)
+    out
+}
+
+priv struct Hit {
+    inline: Inline
+    next: u64
+}
+
+priv struct TagHit {
+    inline: Inline
+    next: u64
+    name: str
+}
+
+priv fn flush_pending(src: str, mut text_start: u64, at: u64, mut text: str, mut out: Vec<Inline>) {
+    if text.is_empty() { return }
+    out.push(Inline { span: Span { start: text_start, end: at }, kind: .Text(text.clone()) })
+    text = ""
+    text_start = at
+}
+
+priv fn text_hard_break(text: str) -> bool {
+    text.ends_with("  ") || text.ends_with("\\")
+}
+
+priv fn trim_break_spaces(mut text: str) {
+    while text.ends_with(" ") || text.ends_with("\\") {
+        let n = text.len()
+        if n == 0 { break }
+        text = text[..n - 1].clone()
+    }
+}
+
+priv fn next_char(src: str, at: u64, end: u64) -> u64 {
+    let i = at + 1
+    while i < end && i < src.len() && !src.is_char_boundary(i) { i += 1 }
+    if i > end { end } else { i }
+}
+
+priv fn skip_comment(src: str, at: u64, end: u64) -> u64 {
+    if at + 1 >= end || src.byte(at) != '%' || src.byte(at + 1) != '%' { return at }
+    let i = at + 2
+    while i + 1 < end {
+        if src.byte(i) == '%' && src.byte(i + 1) == '%' { return i + 2 }
+        i += 1
+    }
+    at
+}
+
+priv fn skip_line_prefix(src: str, at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && (src.byte(i) == ' ' || src.byte(i) == '\t') { i += 1 }
+    while i < end && src.byte(i) == '>' {
+        i += 1
+        if i < end && src.byte(i) == ' ' { i += 1 }
+        while i < end && (src.byte(i) == ' ' || src.byte(i) == '\t') { i += 1 }
+    }
+    i
+}
+
+priv fn at_closer(src: str, at: u64, end: u64, closer: u8) -> bool {
+    if closer == '*' { return at < end && src.byte(at) == '*' }
+    if closer == '_' { return at < end && src.byte(at) == '_' }
+    if closer == '~' { return at + 1 < end && src.byte(at) == '~' && src.byte(at + 1) == '~' }
+    if closer == '=' { return at + 1 < end && src.byte(at) == '=' && src.byte(at + 1) == '=' }
+    if closer == 'S' { return at + 1 < end && src.byte(at) == '*' && src.byte(at + 1) == '*' }
+    if closer == 'U' { return at + 1 < end && src.byte(at) == '_' && src.byte(at + 1) == '_' }
+    false
+}
+
+priv fn read_code(src: str, at: u64, end: u64) -> Option<Hit> {
+    let n: u64 = 0
+    let i = at
+    while i < end && src.byte(i) == '`' {
+        i += 1
+        n += 1
+    }
+    let j = i
+    while j < end {
+        if src.byte(j) == '`' {
+            let m: u64 = 0
+            let k = j
+            while k < end && src.byte(k) == '`' {
+                k += 1
+                m += 1
+            }
+            if m == n {
+                let body = slice_str(src, i, j)
+                body = body.replace("\n", " ")
+                if body.starts_with(" ") && body.ends_with(" ") && body.trim() != "" {
+                    body = body[1..body.len() - 1].clone()
+                }
+                return .Some(Hit { inline: Inline { span: Span { start: at, end: k }, kind: .Code(body) }, next: k })
+            }
+            j = k
+        } else {
+            j += 1
+        }
+    }
+    .None
+}
+
+priv fn read_wiki(src: str, at: u64, end: u64, embed: bool) -> Option<Hit> {
+    let open = if embed { at + 3 } else { at + 2 }
+    let close = find_pair(src, open, end, ']')
+    let .Some(stop) = close else { return .None }
+    let inner = slice_str(src, open, stop)
+    let target = parse_link_target(inner)
+    let kind: InlineKind = if embed { .Embed(target) } else { .WikiLink(target) }
+    .Some(Hit { inline: Inline { span: Span { start: at, end: stop + 2 }, kind }, next: stop + 2 })
+}
+
+priv fn find_pair(src: str, from: u64, end: u64, ch: u8) -> Option<u64> {
+    let i = from
+    while i + 1 < end {
+        if src.byte(i) == ch && src.byte(i + 1) == ch { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_link_target(inner: str) -> LinkTarget {
+    let alias: Option<str> = .None
+    let rest = inner.clone()
+    if (try rest.find("|")).ok() is .Some(bar) {
+        alias = .Some(rest[bar + 1..].clone())
+        rest = rest[..bar].clone()
+    }
+    let heading: Option<str> = .None
+    let target = rest.clone()
+    if (try target.find("#")).ok() is .Some(hash) {
+        heading = .Some(target[hash + 1..].clone())
+        target = target[..hash].clone()
+    }
+    LinkTarget { target: target.trim(), heading, alias }
+}
+
+priv fn read_image(src: str, at: u64, end: u64) -> Option<Hit> {
+    let label = read_bracket(src, at + 1, end)
+    let .Some(lab) = label else { return .None }
+    let dest = read_dest(src, lab.next, end)
+    let .Some(d) = dest else { return .None }
+    .Some(Hit {
+        inline: Inline { span: Span { start: at, end: d.next }, kind: .Image { url: d.url, alt: lab.text, title: d.title } },
+        next: d.next
+    })
+}
+
+priv fn read_link(src: str, at: u64, end: u64, mut tags: Vec<str>) -> Option<Hit> {
+    let label = read_bracket(src, at, end)
+    let .Some(lab) = label else { return .None }
+    let dest = read_dest(src, lab.next, end)
+    let .Some(d) = dest else { return .None }
+    let children = parse_inlines(src, lab.inner_start, lab.inner_end, mut tags)
+    .Some(Hit {
+        inline: Inline { span: Span { start: at, end: d.next }, kind: .Link { url: d.url, title: d.title, children } },
+        next: d.next
+    })
+}
+
+priv struct Label {
+    text: str
+    inner_start: u64
+    inner_end: u64
+    next: u64
+}
+
+priv fn read_bracket(src: str, at: u64, end: u64) -> Option<Label> {
+    if at >= end || src.byte(at) != '[' { return .None }
+    let i = at + 1
+    let depth: u64 = 1
+    while i < end {
+        if src.byte(i) == '\\' && i + 1 < end {
+            i += 2
+            continue
+        }
+        if src.byte(i) == '[' { depth += 1 }
+        if src.byte(i) == ']' {
+            depth -= 1
+            if depth == 0 {
+                return .Some(Label { text: slice_str(src, at + 1, i), inner_start: at + 1, inner_end: i, next: i + 1 })
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv struct Dest {
+    url: str
+    title: Option<str>
+    next: u64
+}
+
+priv fn read_dest(src: str, at: u64, end: u64) -> Option<Dest> {
+    if at >= end || src.byte(at) != '(' { return .None }
+    let i = at + 1
+    while i < end && (src.byte(i) == ' ' || src.byte(i) == '\t') { i += 1 }
+    let url_start = i
+    if i < end && src.byte(i) == '<' {
+        i += 1
+        url_start = i
+        while i < end && src.byte(i) != '>' { i += 1 }
+        let url = slice_str(src, url_start, i)
+        if i < end && src.byte(i) == '>' { i += 1 }
+        return finish_dest(src, i, end, url)
+    }
+    let depth: u64 = 0
+    while i < end {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < end {
+            i += 2
+            continue
+        }
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        if (b == ' ' || b == '\t') && depth == 0 { break }
+        i += 1
+    }
+    let url = slice_str(src, url_start, i)
+    finish_dest(src, i, end, url)
+}
+
+priv fn finish_dest(src: str, at: u64, end: u64, url: str) -> Option<Dest> {
+    let i = at
+    while i < end && (src.byte(i) == ' ' || src.byte(i) == '\t') { i += 1 }
+    let title: Option<str> = .None
+    if i < end && (src.byte(i) == '"' || src.byte(i) == '\'') {
+        let q = src.byte(i)
+        i += 1
+        let ts = i
+        while i < end && src.byte(i) != q { i += 1 }
+        title = .Some(slice_str(src, ts, i))
+        if i < end && src.byte(i) == q { i += 1 }
+        while i < end && (src.byte(i) == ' ' || src.byte(i) == '\t') { i += 1 }
+    }
+    if i >= end || src.byte(i) != ')' { return .None }
+    .Some(Dest { url: url.clone(), title, next: i + 1 })
+}
+
+priv fn read_autolink(src: str, at: u64, end: u64) -> Option<Hit> {
+    let i = at + 1
+    while i < end && src.byte(i) != '>' && src.byte(i) != '\n' { i += 1 }
+    if i >= end || src.byte(i) != '>' { return .None }
+    let inner = slice_str(src, at + 1, i)
+    if inner.contains(" ") { return .None }
+    if !(inner.contains(":") || inner.contains("@") || inner.starts_with("www.")) { return .None }
+    let url = if inner.contains("@") && !inner.contains(":") { "mailto:$inner" } else { inner.clone() }
+    let child = Inline { span: Span { start: at + 1, end: i }, kind: .Text(inner) }
+    .Some(Hit {
+        inline: Inline { span: Span { start: at, end: i + 1 }, kind: .Link { url, title: .None, children: [child] } },
+        next: i + 1
+    })
+}
+
+priv fn read_bare_autolink(src: str, at: u64, end: u64) -> Option<Hit> {
+    if at > 0 {
+        let prev = src.byte(at - 1)
+        if is_ascii_alnum(prev) || prev == '/' { return .None }
+    }
+    let rest = slice_str(src, at, end)
+    let prefix: str = ""
+    let url: str = ""
+    if rest.starts_with("https://") { prefix = "https://" }
+    else if rest.starts_with("http://") { prefix = "http://" }
+    else if rest.starts_with("www.") { prefix = "www." }
+    else { return .None }
+    let i = at + prefix.len()
+    while i < end {
+        let b = src.byte(i)
+        if is_space(b) || b == '<' || b == '>' { break }
+        i += 1
+    }
+    while i > at && is_trail_punct(src.byte(i - 1)) { i -= 1 }
+    if i <= at + prefix.len() { return .None }
+    let shown = slice_str(src, at, i)
+    url = if prefix == "www." { "http://$shown" } else { shown.clone() }
+    let child = Inline { span: Span { start: at, end: i }, kind: .Text(shown) }
+    .Some(Hit {
+        inline: Inline { span: Span { start: at, end: i }, kind: .Link { url, title: .None, children: [child] } },
+        next: i
+    })
+}
+
+priv fn is_trail_punct(b: u8) -> bool {
+    b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')'
+}
+
+priv fn read_inline_math(src: str, at: u64, end: u64) -> Option<Hit> {
+    if at + 1 >= end || src.byte(at) != '$' { return .None }
+    if src.byte(at + 1) == '$' { return .None }
+    if src.byte(at + 1) == ' ' { return .None }
+    if at > 0 && src.byte(at - 1) == '\\' { return .None }
+    let i = at + 1
+    while i < end {
+        if src.byte(i) == '\\' && i + 1 < end {
+            i += 2
+            continue
+        }
+        if src.byte(i) == '$' && (i == 0 || src.byte(i - 1) != ' ') && src.byte(i - 1) != '\\' {
+            if i + 1 < end && src.byte(i + 1) == '$' { return .None }
+            let body = slice_str(src, at + 1, i)
+            if body.is_empty() { return .None }
+            return .Some(Hit { inline: Inline { span: Span { start: at, end: i + 1 }, kind: .InlineMath(body) }, next: i + 1 })
+        }
+        if src.byte(i) == '\n' { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn read_tag(src: str, at: u64, end: u64) -> Option<TagHit> {
+    if at + 1 >= end || src.byte(at) != '#' { return .None }
+    if at > 0 {
+        let prev = src.byte(at - 1)
+        if is_tag_char(prev) || prev == '/' || prev == '#' { return .None }
+    }
+    let i = at + 1
+    if i >= end || !is_tag_char(src.byte(i)) { return .None }
+    if is_hex_color(src, at, end) { return .None }
+    while i < end && is_tag_char(src.byte(i)) { i += 1 }
+    let name = slice_str(src, at + 1, i)
+    if name.is_empty() { return .None }
+    .Some(TagHit { inline: Inline { span: Span { start: at, end: i }, kind: .Tag(name.clone()) }, next: i, name })
+}
+
+priv fn is_tag_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-' || b == '/' || b >= 128
+}
+
+priv fn is_hex_color(src: str, at: u64, end: u64) -> bool {
+    let i = at + 1
+    let n: u64 = 0
+    while i < end && is_hex(src.byte(i)) {
+        i += 1
+        n += 1
+    }
+    if n != 3 && n != 6 && n != 8 { return false }
+    if i < end && is_tag_char(src.byte(i)) { return false }
+    true
+}
+
+priv fn read_wrap(src: str, at: u64, end: u64, mut tags: Vec<str>) -> Option<Hit> {
+    if at + 1 < end && src.byte(at) == '*' && src.byte(at + 1) == '*' {
+        return read_delimited(src, at, end, 2, 'S', mut tags)
+    }
+    if at + 1 < end && src.byte(at) == '_' && src.byte(at + 1) == '_' {
+        return read_delimited(src, at, end, 2, 'U', mut tags)
+    }
+    if at + 1 < end && src.byte(at) == '~' && src.byte(at + 1) == '~' {
+        return read_delimited(src, at, end, 2, '~', mut tags)
+    }
+    if at + 1 < end && src.byte(at) == '=' && src.byte(at + 1) == '=' {
+        return read_delimited(src, at, end, 2, '=', mut tags)
+    }
+    if src.byte(at) == '*' { return read_delimited(src, at, end, 1, '*', mut tags) }
+    if src.byte(at) == '_' { return read_delimited(src, at, end, 1, '_', mut tags) }
+    .None
+}
+
+priv fn read_delimited(src: str, at: u64, end: u64, n: u64, closer: u8, mut tags: Vec<str>) -> Option<Hit> {
+    let inner = at + n
+    if inner >= end || src.byte(inner) == ' ' { return .None }
+    let close = find_closer(src, inner, end, closer)
+    let .Some(stop) = close else { return .None }
+    if stop == inner { return .None }
+    if src.byte(stop - 1) == ' ' { return .None }
+    let children = parse_until(src, mut inner, stop, 0, mut tags)
+    let kind: InlineKind = match closer {
+        'S' | 'U' => .Strong(children)
+        '*' | '_' => .Em(children)
+        '~' => .Del(children)
+        _ => .Highlight(children)
+    }
+    .Some(Hit { inline: Inline { span: Span { start: at, end: stop + n }, kind }, next: stop + n })
+}
+
+priv fn find_closer(src: str, from: u64, end: u64, closer: u8) -> Option<u64> {
+    let i = from
+    while i < end {
+        i = skip_comment(src, i, end)
+        if i >= end { break }
+        if src.byte(i) == '`' {
+            if read_code(src, i, end) is .Some(code) {
+                i = code.next
+                continue
+            }
+        }
+        if src.byte(i) == '\\' && i + 1 < end {
+            i += 2
+            continue
+        }
+        if at_closer(src, i, end, closer) { return .Some(i) }
+        i += 1
+    }
+    .None
+}

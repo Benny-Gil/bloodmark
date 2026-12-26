@@ -2,34 +2,18 @@
 /// recognize becomes a paragraph.
 namespace bm.doc
 
-/// Stage 1 stub. It reads frontmatter, ATX headings and paragraphs with plain
-/// text only. Stage 2 replaces the body and keeps the signature.
+/// Parses GitHub Flavored Markdown and Obsidian Markdown into `Doc`.
 pub fn parse(src: str) -> Doc {
     let doc = Doc {}
-    let at: u64 = 0
+    let origin: u64 = 0
     if frontmatter(src) is .Some(fm) {
-        at = fm.span.end
-        doc.frontmatter = .Some(fm.clone())
+        origin = body_start(src, fm)
+        collect_frontmatter_tags(fm, mut doc.tags)
+        doc.frontmatter = .Some(fm)
     }
-    while at < src.len() {
-        let end = line_end(src, at)
-        let line: view str = src[at..end]
-        let text = line.trim()
-        if !text.is_empty() {
-            let span = Span { start: at, end }
-            let level = heading_level(text)
-            let body = if level > 0 { text[level..].trim() } else { text }
-            let inlines: Vec<Inline> = [Inline { span, kind: .Text(body.clone()) }]
-            if level > 0 {
-                let slug = "h${doc.toc.len()}"
-                doc.toc.push(TocEntry { level, text: body, slug: slug.clone(), span })
-                doc.blocks.push(Block { span, kind: .Heading { level, slug, inlines } })
-            } else {
-                doc.blocks.push(Block { span, kind: .Paragraph(inlines) })
-            }
-        }
-        at = end + 1
-    }
+    let scan = blank_comments(src, origin)
+    let slugs: Vec<str> = []
+    read_body(src, scan, origin, mut doc, mut slugs)
     doc
 }
 
@@ -47,13 +31,4 @@ pub fn toggle_task(src: str, byte_offset: u64) -> Option<str> {
     let before: view str = src[..byte_offset]
     let after: view str = src[byte_offset + 1..]
     .Some("$before$mark$after")
-}
-
-priv fn line_end(src: str, from: u64) -> u64 { src.find_from("\n", from) ?? src.len() }
-
-priv fn heading_level(line: str) -> u64 {
-    let n: u64 = 0
-    while n < line.len() && line.byte(n) == '#' { n += 1 }
-    if n == 0 || n > 6 || n >= line.len() || line.byte(n) != ' ' { return 0 }
-    n
 }
