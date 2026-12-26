@@ -54,3 +54,419 @@ test "md events map back to source spans" {
     assert found.len() == 1
     assert src[found[0].start..found[0].end] == "Quoted"
 }
+
+test "missing frontmatter leaves the body as markdown" {
+    let doc = parse("# Title\n\nBody\n")
+    assert doc.frontmatter is .None
+    assert doc.toc.len() == 1
+    assert doc.blocks.len() == 2
+}
+
+test "frontmatter reads aliases and title properties" {
+    let src = "---\ntitle: Welcome to Bloodmark\naliases:\n  - Start here\ntags:\n  - bloodmark\n  - showcase\n---\n# Welcome\n"
+    let doc = parse(src)
+    let .Some(fm) = doc.frontmatter else { assert false; return }
+    assert prop_text(fm, "title") == "Welcome to Bloodmark"
+    assert prop_list(fm, "aliases") == ["Start here"]
+    assert doc.tags.contains("bloodmark")
+    assert doc.tags.contains("showcase")
+}
+
+test "CRLF frontmatter still yields a heading" {
+    let src = "---\r\ntitle: CRLF\r\n---\r\n# Head\r\n\r\nText\r\n"
+    let doc = parse(src)
+    let .Some(fm) = doc.frontmatter else { assert false; return }
+    assert prop_text(fm, "title") == "CRLF"
+    assert doc.toc.len() == 1
+    assert doc.toc[0].text == "Head"
+}
+
+test "inline comments disappear and code keeps percent marks" {
+    let src = "Keep %%hide me%% this and `%%code%%`.\n"
+    let doc = parse(src)
+    assert doc.blocks.len() == 1
+    let text = block_plain(doc.blocks[0])
+    assert text.contains("Keep")
+    assert text.contains("this")
+    assert !text.contains("hide me")
+    assert text.contains("%%code%%")
+}
+
+test "multiline comments disappear outside fences" {
+    let src = "Before\n\n%%\nhidden\n%%\n\nAfter\n\n```\n%%stay%%\n```\n"
+    let doc = parse(src)
+    let joined = doc_plain(doc)
+    assert joined.contains("Before")
+    assert joined.contains("After")
+    assert !joined.contains("hidden")
+    assert joined.contains("%%stay%%")
+}
+
+test "headings make unique slugs and a toc" {
+    let src = "# Hello World\n\n## Hello World\n\n### Other\n"
+    let doc = parse(src)
+    assert doc.toc.len() == 3
+    assert doc.toc[0].slug == "hello-world"
+    assert doc.toc[1].slug == "hello-world-1"
+    assert doc.toc[2].level == 3
+}
+
+test "quotes, rules and nested lists parse" {
+    let src = "> quoted\n\n---\n\n- a\n  - b\n- c\n\n1. one\n2. two\n"
+    let doc = parse(src)
+    assert doc.blocks[0].kind is .Quote(_)
+    assert doc.blocks[1].kind is .Rule
+    match doc.blocks[2].kind {
+        .List(list) => {
+            assert !list.ordered
+            assert list.items.len() == 2
+            assert list.items[0].blocks.len() >= 2
+        }
+        _ => assert false
+    }
+    match doc.blocks[3].kind {
+        .List(list) => {
+            assert list.ordered
+            assert list.start == 1
+            assert list.items.len() == 2
+        }
+        _ => assert false
+    }
+}
+
+test "task lists record original offsets" {
+    let src = "- [ ] open\n- [x] done\n- [X] also\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .List(list) => {
+            assert list.items.len() == 3
+            let .Some(a) = list.items[0].task else { assert false; return }
+            let .Some(b) = list.items[1].task else { assert false; return }
+            let .Some(c) = list.items[2].task else { assert false; return }
+            assert !a.checked
+            assert b.checked
+            assert c.checked
+            assert src.byte(a.offset) == ' '
+            assert src.byte(b.offset) == 'x'
+            assert src.byte(c.offset) == 'X'
+            assert toggle_task(src, a.offset) is .Some(_)
+        }
+        _ => assert false
+    }
+}
+
+test "tables keep alignments and cell text" {
+    let src = "| Feature | Syntax | Status |\n|:--------|:------:|-------:|\n| Highlight | `==text==` | ready |\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .Table(table) => {
+            assert table.headers.len() == 3
+            assert table.alignments[0] is .Left
+            assert table.alignments[1] is .Center
+            assert table.alignments[2] is .Right
+            assert table.rows.len() == 1
+            assert cell_plain(table.rows[0][0]) == "Highlight"
+        }
+        _ => assert false
+    }
+}
+
+test "fenced code, mermaid and math fences split by language" {
+    let src = "```rust\nfn main() {}\n```\n\n```mermaid\nflowchart LR\n```\n\n```math\nx+y\n```\n\n```latex\na\n```\n"
+    let doc = parse(src)
+    assert doc.blocks[0].kind is .CodeBlock { lang: "rust", .. }
+    assert doc.blocks[1].kind is .MermaidBlock(_)
+    assert doc.blocks[2].kind is .MathBlock(_)
+    assert doc.blocks[3].kind is .MathBlock(_)
+}
+
+test "display math blocks become MathBlock" {
+    let src = "$$$$\nE=mc^2\n$$$$\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .MathBlock(tex) => assert tex.contains("E=mc^2")
+        _ => assert false
+    }
+}
+
+test "github alerts and foldable callouts keep body blocks" {
+    let src = "> [!NOTE]\n> A GitHub alert with **bold** text.\n\n> [!tip]- A closed callout\n> Hidden.\n>\n> - item\n\n> [!info]+ An open callout\n> Shown.\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .Callout(c) => {
+            assert c.kind == "note"
+            assert !c.foldable
+            assert c.default_open
+            assert c.body.len() >= 1
+        }
+        _ => assert false
+    }
+    match doc.blocks[1].kind {
+        .Callout(c) => {
+            assert c.kind == "tip"
+            assert c.foldable
+            assert !c.default_open
+            assert plain_text(c.title) == "A closed callout"
+            let saw_list = false
+            for block in c.body { if block.kind is .List(_) { saw_list = true } }
+            assert saw_list
+        }
+        _ => assert false
+    }
+    match doc.blocks[2].kind {
+        .Callout(c) => {
+            assert c.kind == "info"
+            assert c.foldable
+            assert c.default_open
+        }
+        _ => assert false
+    }
+}
+
+test "wikilinks, embeds, highlights and tags parse" {
+    let src = "See [[architecture]], [[architecture|How it works]], [[architecture#Packages|the packages]] and ![[pic.png]]. Also ==mark== and #nested/tags.\n\n![[architecture]]\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .Paragraph(inlines) => {
+            assert has_wiki(inlines, "architecture", .None, .None)
+            assert has_wiki(inlines, "architecture", .None, .Some("How it works"))
+            assert has_wiki(inlines, "architecture", .Some("Packages"), .Some("the packages"))
+            assert has_embed(inlines, "pic.png")
+            assert has_highlight(inlines)
+            assert has_tag(inlines, "nested/tags")
+        }
+        _ => assert false
+    }
+    assert doc.blocks[1].kind is .EmbedBlock(_)
+    assert doc.tags.contains("nested/tags")
+}
+
+test "inline math ignores currency and escaped dollars" {
+    let src = "Pay $$5 and $$10, keep $$E=mc^2$$, and \\$$x$$.\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .Paragraph(inlines) => {
+            assert count_math(inlines) == 1
+            let text = inlines_plain(inlines)
+            assert text.contains("5")
+            assert text.contains("10")
+        }
+        _ => assert false
+    }
+}
+
+test "tags ignore headings, hex colors, urls and code" {
+    let src = "# Heading\n\nColor #ff00aa and [x](https://ex.com/#frag) and `#code` and #real.\n"
+    let doc = parse(src)
+    assert doc.tags.contains("real")
+    assert !doc.tags.contains("ff00aa")
+    assert !doc.tags.contains("frag")
+    assert !doc.tags.contains("code")
+    assert !doc.tags.contains("Heading")
+}
+
+test "toggle_task works after frontmatter, CRLF, comments and unicode" {
+    let src = "---\r\ntitle: T\r\n---\r\n%%c%%\r\n- [ ] två\r\n"
+    let doc = parse(src)
+    let offset = first_task_offset(doc)
+    let .Some(at) = offset else { assert false; return }
+    assert src.byte(at) == ' '
+    let .Some(next) = toggle_task(src, at) else { assert false; return }
+    assert next.contains("[x]")
+    let again = parse(next)
+    let .Some(at2) = first_task_offset(again) else { assert false; return }
+    let .Some(back) = toggle_task(next, at2) else { assert false; return }
+    assert back.contains("[ ]")
+}
+
+test "utf-8 paragraphs keep source spans" {
+    let src = "Café 🌿\n"
+    let doc = parse(src)
+    assert doc.blocks.len() == 1
+    let span = doc.blocks[0].span
+    assert src[span.start..span.end] == "Café 🌿"
+}
+
+test "welcome sample parses the advertised features" {
+    let src = welcome_src()
+    let doc = parse(src)
+    let .Some(fm) = doc.frontmatter else { assert false; return }
+    assert prop_text(fm, "title") == "Welcome to Bloodmark"
+    assert doc.toc.len() >= 6
+    assert doc.tags.contains("showcase")
+    assert doc.tags.contains("markdown/obsidian")
+    assert !doc_plain(doc).contains("This comment must not appear")
+    assert has_kind(doc, "Callout")
+    assert has_kind(doc, "Table")
+    assert has_kind(doc, "Mermaid")
+    assert has_kind(doc, "Math")
+    assert has_kind(doc, "Embed")
+    assert has_kind(doc, "List")
+}
+
+test "architecture sample parses tables, mermaid and callouts" {
+    let src = architecture_src()
+    let doc = parse(src)
+    let .Some(fm) = doc.frontmatter else { assert false; return }
+    assert prop_text(fm, "title") == "Architecture"
+    assert has_kind(doc, "Table")
+    assert has_kind(doc, "Mermaid")
+    assert has_kind(doc, "Callout")
+    assert doc.tags.contains("design")
+}
+
+priv fn prop_text(fm: Frontmatter, key: str) -> str {
+    for prop in fm.properties {
+        if prop.key == key && prop.value is .Text(text) { return text.clone() }
+    }
+    ""
+}
+
+priv fn prop_list(fm: Frontmatter, key: str) -> Vec<str> {
+    for prop in fm.properties {
+        if prop.key == key && prop.value is .List(items) { return items.clone() }
+    }
+    []
+}
+
+priv fn block_plain(block: Block) -> str {
+    match block.kind {
+        .Heading { inlines, .. } | .Paragraph(inlines) => inlines_plain(inlines)
+        .CodeBlock { code, .. } | .MermaidBlock(code) | .MathBlock(code) => code.clone()
+        .Quote(blocks) => blocks_plain(blocks)
+        .Callout(c) => blocks_plain(c.body)
+        .List(list) => list_plain(list)
+        .Table(table) => table_plain(table)
+        .EmbedBlock(t) => t.target.clone()
+        .Rule => ""
+    }
+}
+
+priv fn inlines_plain(inlines: Vec<Inline>) -> str {
+    let out = ""
+    for item in inlines {
+        match item.kind {
+            .Text(t) | .Code(t) | .Tag(t) | .InlineMath(t) => out.push(t)
+            .Em(xs) | .Strong(xs) | .Del(xs) | .Highlight(xs) => out.push(inlines_plain(xs))
+            .Link { children, .. } => out.push(inlines_plain(children))
+            .WikiLink(t) | .Embed(t) => out.push(t.alias ?? t.target.clone())
+            .Image { alt, .. } => out.push(alt)
+            .Break(_) => out.push(" ")
+        }
+    }
+    out
+}
+
+priv fn blocks_plain(blocks: Vec<Block>) -> str {
+    let out = ""
+    for block in blocks { out.push(block_plain(block)) }
+    out
+}
+
+priv fn list_plain(list: List) -> str {
+    let out = ""
+    for item in list.items { out.push(blocks_plain(item.blocks)) }
+    out
+}
+
+priv fn table_plain(table: Table) -> str {
+    let out = ""
+    for cell in table.headers { out.push(cell_plain(cell)) }
+    for row in table.rows {
+        for cell in row { out.push(cell_plain(cell)) }
+    }
+    out
+}
+
+priv fn cell_plain(cell: TableCell) -> str { inlines_plain(cell.inlines) }
+
+priv fn doc_plain(doc: Doc) -> str { blocks_plain(doc.blocks) }
+
+priv fn has_wiki(inlines: Vec<Inline>, target: str, heading: Option<str>, alias: Option<str>) -> bool {
+    for item in inlines {
+        if item.kind is .WikiLink(t) {
+            if t.target == target && t.heading == heading && t.alias == alias { return true }
+        }
+        if item.kind is .Em(xs) | .Strong(xs) | .Del(xs) | .Highlight(xs) {
+            if has_wiki(xs, target, heading, alias) { return true }
+        }
+    }
+    false
+}
+
+priv fn has_embed(inlines: Vec<Inline>, target: str) -> bool {
+    for item in inlines {
+        if item.kind is .Embed(t) && t.target == target { return true }
+    }
+    false
+}
+
+priv fn has_highlight(inlines: Vec<Inline>) -> bool {
+    for item in inlines { if item.kind is .Highlight(_) { return true } }
+    false
+}
+
+priv fn has_tag(inlines: Vec<Inline>, name: str) -> bool {
+    for item in inlines { if item.kind is .Tag(t) && t == name { return true } }
+    false
+}
+
+priv fn count_math(inlines: Vec<Inline>) -> u64 {
+    let n: u64 = 0
+    for item in inlines { if item.kind is .InlineMath(_) { n += 1 } }
+    n
+}
+
+priv fn first_task_offset(doc: Doc) -> Option<u64> {
+    for block in doc.blocks {
+        if block.kind is .List(list) {
+            for item in list.items {
+                if item.task is .Some(task) { return .Some(task.offset) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_kind(doc: Doc, name: str) -> bool {
+    blocks_have_kind(doc.blocks, name)
+}
+
+priv fn blocks_have_kind(blocks: Vec<Block>, name: str) -> bool {
+    for block in blocks {
+        if kind_name(block) == name { return true }
+        match block.kind {
+            .Quote(inner) => { if blocks_have_kind(inner, name) { return true } }
+            .Callout(c) => { if blocks_have_kind(c.body, name) { return true } }
+            .List(list) => {
+                for item in list.items { if blocks_have_kind(item.blocks, name) { return true } }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn kind_name(block: Block) -> str {
+    match block.kind {
+        .Heading { .. } => "Heading"
+        .Paragraph(_) => "Paragraph"
+        .Quote(_) => "Quote"
+        .Callout(_) => "Callout"
+        .List(_) => "List"
+        .Table(_) => "Table"
+        .CodeBlock { .. } => "Code"
+        .MermaidBlock(_) => "Mermaid"
+        .MathBlock(_) => "Math"
+        .EmbedBlock(_) => "Embed"
+        .Rule => "Rule"
+    }
+}
+
+priv fn welcome_src() -> str {
+    "---\ntitle: Welcome to Bloodmark\ntags: [bloodmark, showcase]\naliases:\n  - Start here\ncreated: 2026-12-27\npublished: true\n---\n\n# Welcome to Bloodmark\n\nBloodmark edits **Obsidian** and *GitHub Flavored Markdown* notes in a ~~web~~ native window. This note uses ==every supported feature== once. #showcase #markdown/obsidian\n\n%%This comment must not appear in the preview.%%\n\n## Links and embeds\n\n- A wikilink: [[architecture]]\n- A wikilink with an alias: [[architecture|How it works]]\n- A wikilink to a heading: [[architecture#Packages|the packages]]\n- A web link: [GitHub Flavored Markdown](https://github.github.com/gfm/)\n\n![[architecture]]\n\n## Tasks\n\n- [x] Open a vault\n- [ ] Click this checkbox in the preview\n  - [ ] A nested task\n\n1. First\n2. Second\n\n## Table\n\n| Feature | Syntax | Status |\n|:--------|:------:|-------:|\n| Highlight | `==text==` | ready |\n| Tag | `#tag` | ready |\n| Math | `$$x$$` | ready |\n\n## Alerts and callouts\n\n> [!NOTE]\n> A GitHub alert with **bold** text.\n\n> [!WARNING]\n> Save the note before you close the window.\n\n> [!tip]- A closed callout\n> This text is hidden until you open the callout.\n>\n> - It can hold a list.\n\n> [!info]+ An open callout\n> You can close this callout.\n\n> A plain quote.\n\n## Diagrams\n\n```mermaid\nflowchart LR\n    A[Markdown] --> B{Parser}\n    B -->|blocks| C[Preview]\n    B -->|mermaid| D[Diagram]\n    D --> C\n```\n\n```mermaid\nsequenceDiagram\n    participant E as Editor\n    participant V as Vault\n    E->>V: save_note\n    V-->>E: done\n    Note over E,V: poll_changed finds external edits\n```\n\n## Math\n\nInline math: $$E=mc^2$$.\n\n$$$$\n\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}\n$$$$\n\n## Code\n\n```rust\nfn main() {\n    println!(\"Hello from a code block\"); // highlighted\n}\n```\n\n---\n\nThe end.\n"
+}
+
+priv fn architecture_src() -> str {
+    "---\ntitle: Architecture\ntags:\n  - bloodmark\n  - design\n---\n\n# Architecture\n\nThis note is the target of the links in [[welcome]].\n\n## Packages\n\n| Package | Job |\n|---|---|\n| `bm.doc` | Parses Markdown |\n| `bm.diagram` | Lays out Mermaid, code and math |\n| `bm.vault` | Finds, loads and saves notes |\n| `bm.app` | Draws the window |\n\n```mermaid\nflowchart TD\n    app[bm.app] --> doc[bm.doc]\n    app --> diagram[bm.diagram]\n    app --> vault[bm.vault]\n```\n\n> [!IMPORTANT]\n> Only `bm.app` uses the window. #design\n\nGo back to [[welcome#Tasks|the tasks]].\n"
+}

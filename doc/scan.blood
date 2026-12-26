@@ -1,0 +1,155 @@
+/// Byte helpers and comment blanking. Comment bytes become spaces so later
+/// Markdown scans keep the original offsets.
+namespace bm.doc
+
+priv fn line_end(src: str, from: u64) -> u64 { src.find_from("\n", from) ?? src.len() }
+
+priv fn next_line(src: str, end: u64) -> u64 {
+    if end < src.len() && src.byte(end) == '\n' { return end + 1 }
+    end
+}
+
+priv fn slice_str(src: str, start: u64, end: u64) -> str {
+    if start >= end || start >= src.len() { return "" }
+    let stop = if end > src.len() { src.len() } else { end }
+    if !src.is_char_boundary(start) || !src.is_char_boundary(stop) { return "" }
+    src[start..stop].clone()
+}
+
+priv fn bytes_text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn map_span(span: md.Span, origin: u64) -> Span {
+    Span { start: span.start + origin, end: span.end + origin }
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+}
+
+priv fn blank_comments(src: str, from: u64) -> str {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let at = from
+    let fence_ch: u8 = 0
+    let fence_n: u64 = 0
+    while at < n {
+        if fence_n > 0 {
+            if let_fence_close(bytes.view_of(), at, fence_ch, fence_n) {
+                fence_n = 0
+                fence_ch = 0
+            }
+            at = skip_line_bytes(bytes.view_of(), at)
+            continue
+        }
+        if let_fence_open(bytes.view_of(), at) is .Some(open) {
+            fence_ch = open.0
+            fence_n = open.1
+            at = skip_line_bytes(bytes.view_of(), at)
+            continue
+        }
+        if bytes[at] == '`' {
+            at = skip_code_span(bytes.view_of(), at)
+            continue
+        }
+        if at + 1 < n && bytes[at] == '%' && bytes[at + 1] == '%' {
+            let close = find_comment_end(bytes.view_of(), at + 2)
+            if close is .Some(end) {
+                let i = at
+                while i < end {
+                    if bytes[i] != '\n' && bytes[i] != '\r' { bytes[i] = ' ' }
+                    i += 1
+                }
+                at = end
+                continue
+            }
+        }
+        at += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn skip_line_bytes(bytes: [u8], at: u64) -> u64 {
+    let i = at
+    while i < bytes.len() && bytes[i] != '\n' { i += 1 }
+    if i < bytes.len() { i + 1 } else { i }
+}
+
+priv fn line_start_at(bytes: [u8], at: u64) -> bool {
+    at == 0 || bytes[at - 1] == '\n'
+}
+
+priv fn fence_run(bytes: [u8], at: u64) -> (u8, u64, u64) {
+    let i = at
+    let indent: u64 = 0
+    while i < bytes.len() && indent < 4 && (bytes[i] == ' ' || bytes[i] == '\t') {
+        i += 1
+        indent += 1
+    }
+    if i >= bytes.len() { return (0, 0, i) }
+    let ch = bytes[i]
+    if ch != '`' && ch != '~' { return (0, 0, i) }
+    let n: u64 = 0
+    while i < bytes.len() && bytes[i] == ch {
+        i += 1
+        n += 1
+    }
+    (ch, n, i)
+}
+
+priv fn let_fence_open(bytes: [u8], at: u64) -> Option<(u8, u64)> {
+    if !line_start_at(bytes, at) { return .None }
+    let run = fence_run(bytes, at)
+    if run.1 >= 3 { .Some((run.0, run.1)) } else { .None }
+}
+
+priv fn let_fence_close(bytes: [u8], at: u64, ch: u8, n: u64) -> bool {
+    if !line_start_at(bytes, at) { return false }
+    let run = fence_run(bytes, at)
+    if run.0 != ch || run.1 < n { return false }
+    let i = run.2
+    while i < bytes.len() && bytes[i] != '\n' {
+        if bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\r' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn skip_code_span(bytes: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    let i = at
+    while i < bytes.len() && bytes[i] == '`' {
+        i += 1
+        n += 1
+    }
+    let j = i
+    while j < bytes.len() {
+        if bytes[j] == '`' {
+            let m: u64 = 0
+            let k = j
+            while k < bytes.len() && bytes[k] == '`' {
+                k += 1
+                m += 1
+            }
+            if m == n { return k }
+            j = k
+        } else {
+            j += 1
+        }
+    }
+    i
+}
+
+priv fn find_comment_end(bytes: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < bytes.len() {
+        if bytes[i] == '%' && bytes[i + 1] == '%' { return .Some(i + 2) }
+        i += 1
+    }
+    .None
+}
