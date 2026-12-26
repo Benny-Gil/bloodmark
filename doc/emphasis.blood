@@ -1,0 +1,104 @@
+/// Bold and italic text by the delimiter rules of CommonMark. One run such as
+/// `***` can hold bold and italic, and a run of the other length inside does not close it.
+namespace bm.doc
+
+/// A run of `*` or `_` around one position. `len` counts the whole run, also the
+/// part that an outer level already used.
+@derive(Copy)
+priv struct DelimRun { len: u64, end: u64, opens: bool, closes: bool }
+
+/// An open run in `find_emphasis`. `left` counts the delimiters without a partner.
+@derive(Copy)
+priv struct Opener { len: u64, left: u64, closes: bool }
+
+/// The partner of the outermost delimiter: `n` bytes at `at`.
+@derive(Copy)
+priv struct EmphasisEnd { at: u64, n: u64 }
+
+priv fn read_emphasis(src: str, at: u64, end: u64, mut tags: Vec<str>) -> Option<Hit> {
+    let .Some(close) = find_emphasis(src, at, end) else { return .None }
+    let children = parse_inlines(src, at + close.n, close.at, mut tags)
+    let next = close.at + close.n
+    let kind: InlineKind = if close.n == 2 { .Strong(children) } else { .Em(children) }
+    .Some(Hit { inline: Inline { span: Span { start: at, end: next }, kind }, next })
+}
+
+/// Matches runs from the inside out until each delimiter from `at` has a partner.
+/// `.None` means that the byte at `at` is plain text.
+priv fn find_emphasis(src: str, at: u64, end: u64) -> Option<EmphasisEnd> {
+    let ch = src.byte(at)
+    let first = delim_run(src, at)
+    if !first.opens || first.end >= end { return .None }
+    let open: Vec<Opener> = [Opener { len: first.len, left: first.end - at, closes: first.closes }]
+    let i = first.end
+    while i < end {
+        i = skip_comment(src, i, end)
+        if i >= end { break }
+        let b = src.byte(i)
+        if b == '`' {
+            if read_code(src, i, end) is .Some(code) {
+                i = code.next
+                continue
+            }
+        }
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b != ch {
+            i += 1
+            continue
+        }
+        let run = delim_run(src, i)
+        let stop = if run.end > end { end } else { run.end }
+        while run.closes && i < stop {
+            let .Some(ix) = partner(open, run) else { break }
+            open.truncate(ix + 1)
+            let n: u64 = if open[ix].left >= 2 && stop - i >= 2 { 2 } else { 1 }
+            open[ix].left -= n
+            if open[ix].left == 0 {
+                if ix == 0 { return .Some(EmphasisEnd { at: i, n }) }
+                open.truncate(ix)
+            }
+            i += n
+        }
+        if run.opens && i < stop { open.push(Opener { len: run.len, left: stop - i, closes: run.closes }) }
+        i = stop
+    }
+    .None
+}
+
+/// The nearest opener that `run` can close.
+priv fn partner(open: Vec<Opener>, run: DelimRun) -> Option<u64> {
+    let ix = open.len()
+    while ix > 0 {
+        ix -= 1
+        let o = open[ix]
+        // CommonMark rule 9: this keeps `*a**b*` one italic text.
+        let clash = (o.closes || run.opens) && (o.len + run.len) % 3 == 0 && !(o.len % 3 == 0 && run.len % 3 == 0)
+        if !clash { return .Some(ix) }
+    }
+    .None
+}
+
+priv fn delim_run(src: str, at: u64) -> DelimRun {
+    let ch = src.byte(at)
+    let start = at
+    while start > 0 && src.byte(start - 1) == ch { start -= 1 }
+    let stop = at
+    while stop < src.len() && src.byte(stop) == ch { stop += 1 }
+    let before: u8 = if start > 0 { src.byte(start - 1) } else { ' ' }
+    let after: u8 = if stop < src.len() { src.byte(stop) } else { ' ' }
+    let left = !is_space(after) && (!is_punct(after) || is_space(before) || is_punct(before))
+    let right = !is_space(before) && (!is_punct(before) || is_space(after) || is_punct(after))
+    // An underscore inside a word, such as `snake_case`, is plain text.
+    let word = ch == '_'
+    DelimRun {
+        len: stop - start
+        end: stop
+        opens: left && (!word || !right || is_punct(before))
+        closes: right && (!word || !left || is_punct(after))
+    }
+}
+
+priv fn is_punct(b: u8) -> bool { b > ' ' && b < 127 && !is_ascii_alnum(b) }

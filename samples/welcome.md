@@ -9,7 +9,7 @@ published: true
 
 # Welcome to Bloodmark
 
-Bloodmark edits **Obsidian** and *GitHub Flavored Markdown* notes in a ~~web~~ native window. This note uses ==every supported feature== once. #showcase #markdown/obsidian
+Bloodmark edits **Obsidian** and *GitHub Flavored Markdown* notes, ***both at once***, in a ~~web~~ native window. This note uses ==every supported feature== once. #showcase #markdown/obsidian
 
 %%This comment must not appear in the preview.%%
 

@@ -241,6 +241,69 @@ test "wikilinks, embeds, highlights and tags parse" {
     assert doc.tags.contains("nested/tags")
 }
 
+/// Writes the inline tree as text: `b(..)` is bold and `i(..)` is italic.
+priv fn outline(inlines: Vec<Inline>) -> str {
+    let out = ""
+    for x in inlines {
+        match x.kind {
+            .Text(t) => out.push(t)
+            .Strong(kids) => out.push("b(${outline(kids)})")
+            .Em(kids) => out.push("i(${outline(kids)})")
+            .Code(t) => out.push("c($t)")
+            _ => out.push("?")
+        }
+    }
+    out
+}
+
+priv fn outline_of(src: str) -> str {
+    let doc = parse(src)
+    if doc.blocks.len() == 1 && doc.blocks[0].kind is .Paragraph(inlines) { outline(inlines) } else { "no paragraph" }
+}
+
+test "bold and italic nest in each form without stray delimiters" {
+    assert outline_of("***both***") == "i(b(both))"
+    assert outline_of("___both___") == "i(b(both))"
+    assert outline_of("**_both_**") == "b(i(both))"
+    assert outline_of("*__both__*") == "i(b(both))"
+    assert outline_of("a ***both***, b") == "a i(b(both)), b"
+}
+
+test "nested emphasis keeps source spans" {
+    let src = "x ***both*** y"
+    let doc = parse(src)
+    assert doc.blocks[0].kind is .Paragraph(top) && top.len() == 3
+    if doc.blocks[0].kind is .Paragraph(top) {
+        assert src[top[1].span.start..top[1].span.end] == "***both***"
+        let kids: Vec<Inline> = match top[1].kind { .Em(k) | .Strong(k) => k.clone(), _ => [] }
+        assert kids.len() == 1
+        let inner: Vec<Inline> = match kids[0].kind { .Em(k) | .Strong(k) => k.clone(), _ => [] }
+        assert inner.len() == 1 && src[inner[0].span.start..inner[0].span.end] == "both"
+    }
+}
+
+test "emphasis with runs of different lengths follows CommonMark" {
+    assert outline_of("*a **b** c*") == "i(a b(b) c)"
+    assert outline_of("**a *b* c**") == "b(a i(b) c)"
+    assert outline_of("***a** b*") == "i(b(a) b)"
+    assert outline_of("***a* b**") == "b(i(a) b)"
+    assert outline_of("**a *b***") == "b(a i(b))"
+    assert outline_of("*a **b***") == "i(a b(b))"
+    assert outline_of("*a**b*") == "i(a**b)"
+    assert outline_of("****a****") == "b(b(a))"
+    assert outline_of("**a*") == "*i(a)"
+    assert outline_of("***a**") == "*b(a)"
+}
+
+test "delimiters that cannot open or close stay plain text" {
+    assert outline_of("snake_case_name and a__b__c") == "snake_case_name and a__b__c"
+    assert outline_of("2 * 3 * 4") == "2 * 3 * 4"
+    assert outline_of("**open") == "**open"
+    assert outline_of("***") == "no paragraph"
+    assert outline_of("**a `**` b**") == "b(a c(**) b)"
+    assert outline_of("*a \\* b*") == "i(a * b)"
+}
+
 test "inline math ignores currency and escaped dollars" {
     let src = "Pay $$5 and $$10, keep $$E=mc^2$$, and \\$$x$$.\n"
     let doc = parse(src)

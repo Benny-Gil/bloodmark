@@ -193,12 +193,8 @@ priv fn skip_line_prefix(src: str, at: u64, end: u64) -> u64 {
 }
 
 priv fn at_closer(src: str, at: u64, end: u64, closer: u8) -> bool {
-    if closer == '*' { return at < end && src.byte(at) == '*' }
-    if closer == '_' { return at < end && src.byte(at) == '_' }
     if closer == '~' { return at + 1 < end && src.byte(at) == '~' && src.byte(at + 1) == '~' }
     if closer == '=' { return at + 1 < end && src.byte(at) == '=' && src.byte(at + 1) == '=' }
-    if closer == 'S' { return at + 1 < end && src.byte(at) == '*' && src.byte(at + 1) == '*' }
-    if closer == 'U' { return at + 1 < end && src.byte(at) == '_' && src.byte(at + 1) == '_' }
     false
 }
 
@@ -478,20 +474,13 @@ priv fn is_hex_color(src: str, at: u64, end: u64) -> bool {
 }
 
 priv fn read_wrap(src: str, at: u64, end: u64, mut tags: Vec<str>) -> Option<Hit> {
-    if at + 1 < end && src.byte(at) == '*' && src.byte(at + 1) == '*' {
-        return read_delimited(src, at, end, 2, 'S', mut tags)
-    }
-    if at + 1 < end && src.byte(at) == '_' && src.byte(at + 1) == '_' {
-        return read_delimited(src, at, end, 2, 'U', mut tags)
-    }
+    if src.byte(at) == '*' || src.byte(at) == '_' { return read_emphasis(src, at, end, mut tags) }
     if at + 1 < end && src.byte(at) == '~' && src.byte(at + 1) == '~' {
         return read_delimited(src, at, end, 2, '~', mut tags)
     }
     if at + 1 < end && src.byte(at) == '=' && src.byte(at + 1) == '=' {
         return read_delimited(src, at, end, 2, '=', mut tags)
     }
-    if src.byte(at) == '*' { return read_delimited(src, at, end, 1, '*', mut tags) }
-    if src.byte(at) == '_' { return read_delimited(src, at, end, 1, '_', mut tags) }
     .None
 }
 
@@ -503,12 +492,7 @@ priv fn read_delimited(src: str, at: u64, end: u64, n: u64, closer: u8, mut tags
     if stop == inner { return .None }
     if src.byte(stop - 1) == ' ' { return .None }
     let children = parse_until(src, mut inner, stop, 0, mut tags)
-    let kind: InlineKind = match closer {
-        'S' | 'U' => .Strong(children)
-        '*' | '_' => .Em(children)
-        '~' => .Del(children)
-        _ => .Highlight(children)
-    }
+    let kind: InlineKind = if closer == '~' { .Del(children) } else { .Highlight(children) }
     .Some(Hit { inline: Inline { span: Span { start: at, end: stop + n }, kind }, next: stop + n })
 }
 
