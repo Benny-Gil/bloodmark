@@ -1,0 +1,113 @@
+/// Obsidian link targets: which file a wikilink means, and how an embed loads.
+namespace bm.vault
+
+/// The usual value for `max_depth` in `load_embed`.
+pub const MAX_EMBED_DEPTH: u64 = 5
+
+/// Finds the file for a wikilink target. `#heading` and `|alias` have no effect.
+///
+/// A target with a folder first matches from the root of the vault. In other
+/// cases the nearest match wins: the folder of `from_rel`, then its closest
+/// parent folder, then the shortest path. `./` and `../` start at the folder of
+/// `from_rel`, and `/` starts at the root. Case matters only to break a tie.
+pub fn resolve_wikilink(vault: Vault, from_rel: str, target: str) -> Option<str> {
+    let wanted = link_path(target)
+    if wanted.is_empty() || wanted.ends_with("/") { return .None }
+    let folder = std.path.parent(from_rel) ?? ""
+    if folder == "." { folder = "" }
+    let from_root = true
+    if wanted.starts_with("./") || wanted.starts_with("../") {
+        wanted = std.path.normalize(std.path.join(folder, wanted))
+    } else if wanted.starts_with("/") {
+        wanted = std.path.normalize(wanted)[1..].clone()
+    } else {
+        wanted = std.path.normalize(wanted)
+        from_root = false
+    }
+
+    let search = LinkSearch { path: wanted.lower(), raw: wanted.clone(), folder: folder.lower(), from_root }
+    let parts = search.path.split("/")
+    let base = parts[parts.len() - 1].clone()
+    let best: Option<LinkRank> = .None
+    consider(vault, search, base, mut best)
+    // The index has no note extension, so `note.md` is also under `note`.
+    if is_note_path(base) { consider(vault, search, without_note_extension(base), mut best) }
+    if best is .Some(b) { .Some(vault.entries[b.at].rel.clone()) } else { .None }
+}
+
+/// Loads the target of `![[target]]` in the note `from_rel`. This function
+/// loads one level: the caller parses `content` and calls again for each embed.
+///
+/// Pass an empty `chain` for the open note. For an embed in an embedded note,
+/// pass `rel` and `chain` from its `EmbedLoad.Note`. The chain stops a cycle, and
+/// one note can still appear two times side by side. `content` is the full note,
+/// also for a target with a `#heading`.
+pub fn load_embed(vault: Vault, from_rel: str, target: str, chain: Vec<str>, max_depth: u64) -> EmbedLoad needs { std.sys.Fs } {
+    let open = chain.clone()
+    if !open.contains(from_rel) { open.push(from_rel.clone()) }
+    let .Some(rel) = resolve_wikilink(vault, from_rel, target) else { return .Missing }
+    if !is_note_path(rel) { return .Attachment(rel) }
+    if open.contains(rel) { return .Cycle(rel) }
+    if open.len() > max_depth { return .TooDeep }
+    let loaded: Option<str> = try load_note(std.path.join(vault.root, rel))
+    let .Some(content) = loaded else { return .Unreadable(rel) }
+    open.push(rel.clone())
+    .Note { rel, content, chain: open }
+}
+
+/// The path part of `path#heading|alias`. A table cell writes the bar as `\|`.
+priv fn link_path(target: str) -> str {
+    let end = target.len()
+    for i in 0..target.len() {
+        let c = target.byte(i)
+        if c == '#' || c == '|' {
+            end = if c == '|' && i > 0 && target.byte(i - 1) == '\\' { i - 1 } else { i }
+            break
+        }
+    }
+    target[..end].trim()
+}
+
+/// `path` and `folder` are in lower case.
+priv struct LinkSearch {
+    path: str
+    raw: str
+    folder: str
+    /// Only a match from the root of the vault counts.
+    from_root: bool
+}
+
+/// A lower value is a better match. `at` is a position in `Vault.entries`.
+@derive(Copy)
+priv struct LinkRank { distance: u64, depth: u64, len: u64, case_differs: u64, at: u64 }
+
+priv fn consider(vault: Vault, search: LinkSearch, key: str, mut best: Option<LinkRank>) {
+    let hits = vault.index.get_cloned(key) ?? []
+    for at in hits {
+        let e: view VaultEntry = vault.entries[at]
+        let .Some(distance) = link_distance(search, e.rel.lower()) else { continue }
+        let same_case = e.rel.ends_with(search.raw) || without_note_extension(e.rel).ends_with(search.raw)
+        let rank = LinkRank { distance, depth: e.depth, len: e.rel.len(), case_differs: if same_case { 0 } else { 1 }, at }
+        if best is .Some(b) && !(compare_ranks(rank, b) is .Less) { continue }
+        best = .Some(rank)
+    }
+}
+
+priv fn compare_ranks(a: LinkRank, b: LinkRank) -> Ordering {
+    a.distance.cmp(b.distance).then(a.depth.cmp(b.depth)).then(a.len.cmp(b.len))
+        .then(a.case_differs.cmp(b.case_differs)).then(a.at.cmp(b.at))
+}
+
+/// How far the match is from the folder of the link, or `.None` for no match.
+priv fn link_distance(search: LinkSearch, rel: str) -> Option<u64> {
+    let stem = without_note_extension(rel)
+    let matched = if rel == search.path || rel.ends_with("/${search.path}") { rel.clone() } else { stem }
+    if matched != search.path && !matched.ends_with("/${search.path}") { return .None }
+    // The folder that holds the match, with a `/` at the end, or empty for the root.
+    let above = matched[..matched.len() - search.path.len()].clone()
+    if above.is_empty() && (search.from_root || search.path.contains("/")) { return .Some(0) }
+    if search.from_root { return .None }
+    let here = if search.folder.is_empty() { "" } else { "${search.folder}/" }
+    if !here.starts_with(above) { return .Some(std.u64.MAX) }
+    .Some(here.split("/").len() - above.split("/").len() + 1)
+}

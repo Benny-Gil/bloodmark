@@ -4,21 +4,155 @@ namespace bm.vault
 
 pub fn VaultEntry.is_note(e: VaultEntry) -> bool { !e.is_dir && is_note_path(e.rel) }
 
-/// Lists the vault and respects `.gitignore`. Hidden files are not listed.
+/// Lists the vault and respects `.gitignore`. Hidden files, `node_modules` and
+/// links to folders are not listed. If `root` is a file, the vault holds only
+/// that file and `Vault.root` is its folder.
 pub fn scan_vault(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
-    // `walk` reports a missing root as text, so read the root first.
+    if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?.kind is .File { return single_file_vault(root) }
+    // `walk` reports an unreadable root as text, so read the root first.
     let _ = std.sys.Fs.list(root)?
-    let entries: Vec<VaultEntry> = []
-    let walker = walk.Walk.new(walk.Options.new([root.clone()]))
+    let options = walk.Options.new([root.clone()])
+    options.excludes.push(walk.Glob.parse("node_modules"))
+    let walker = walk.Walk.new(options)
+    let rows: Vec<SortRow> = []
     while walker.next() is .Some(found) {
         if found.rel.is_empty() || found.rel == "." { continue }
-        let rel = found.rel.clone()
+        let rel = std.path.normalize(found.rel)
+        let segments = rel.split("/")
+        // An ignore file with a `!` rule can bring back a hidden folder.
+        if has_skipped_segment(segments) { continue }
         let is_dir = found.kind is .Dir
-        let name = display_name(rel)
-        let depth = rel.split("/").len() - 1
-        entries.push(VaultEntry { rel, name, is_dir, depth })
+        if !is_dir && !is_file(found.path, found.kind) { continue }
+        rows.push(SortRow.new(rel, segments, is_dir))
     }
-    entries.sort_by { a, b => a.rel.cmp(b.rel) }
+    rows.sort_by { a, b => compare_rows(a, b) }
+    Vault.from_entries(root, [r.entry.clone() for r in rows])
+}
+
+/// Ranks notes by a fuzzy match that ignores case. Each word of the query must
+/// match the name or the path, and a match in the name is worth more. An empty
+/// query gives the first notes in alphabetical order.
+pub fn quick_switch(vault: Vault, query: str, limit: u64) -> Vec<SwitchMatch> {
+    if limit == 0 { return [] }
+    let words: Vec<str> = []
+    let spaced = query.replace("\t", " ").replace("\n", " ")
+    for word in spaced.split(" ") {
+        if !word.trim().is_empty() { words.push(word.trim()) }
+    }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let ranked: Vec<RankedNote> = []
+    for i in 0..vault.entries.len() {
+        let e: view VaultEntry = vault.entries[i]
+        if !e.is_note() { continue }
+        if score_note(mut matcher, words, e) is .Some(score) {
+            ranked.push(RankedNote { at: i, score, len: if words.is_empty() { 0 } else { e.rel.len() }, name: e.name.lower() })
+        }
+    }
+    ranked.sort_by { a, b =>
+        b.score.cmp(a.score).then(a.len.cmp(b.len)).then(a.name.cmp(b.name)).then(a.at.cmp(b.at))
+    }
+    let out: Vec<SwitchMatch> = []
+    for r in ranked {
+        if out.len() == limit { break }
+        let e: view VaultEntry = vault.entries[r.at]
+        out.push(SwitchMatch { rel: e.rel.clone(), name: e.name.clone(), score: r.score })
+    }
+    out
+}
+
+pub fn load_note(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+/// Replaces the file in one step, so a crash cannot leave a partial note. A
+/// failure leaves the old file. A link stays a link, and an existing file keeps
+/// its permissions. The function does not look for an external edit: call
+/// `poll_changed` first, and call `mark_saved` after.
+pub fn save_note(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path)?
+    if std.sys.Fs.exists(real)? {
+        std.sys.Fs.write(real, std.bytes.of_str(content))?
+    } else {
+        // `Fs.write` makes a new file private to the user. This call does not.
+        std.sys.Fs.write_atomic(real, content)?
+    }
+}
+
+/// Creates a note and its missing folders, and returns its path relative to
+/// `root`. Adds `.md` if the path has no note extension. An existing file gives
+/// an `IoError` of the kind `Exists` and does not change.
+pub fn create_note(root: str, rel_path: str, initial_content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadNotePath } {
+    if bad_path_reason(rel_path) is .Some(reason) { fail BadNotePath { path: rel_path.clone(), reason } }
+    let rel = if is_note_path(rel_path) { rel_path.clone() } else { "$rel_path.md" }
+    let path = std.path.join(root, rel)
+    let folder = std.path.parent(path) ?? root.clone()
+    let real_root = std.sys.Fs.resolve(root)?
+    let real_folder = std.sys.Fs.resolve(folder)?
+    if real_folder != real_root && !std.path.is_under_in(std.path.host_flavor(), real_folder, real_root) {
+        fail BadNotePath { path: rel_path.clone(), reason: "a link in the path leaves the vault" }
+    }
+    std.sys.Fs.make_dir_all(real_folder)?
+    write_new(path, initial_content)?
+    rel
+}
+
+priv fn write_new(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, content)
+    let closed: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    let failure = if written.is_err() { written.err() } else { closed.err() }
+    if failure is .Some(e) {
+        if (try std.sys.Fs.remove(path)).is_err() {
+            fail std.sys.IoError { path: "$path (a partial file remains)", kind: e.kind }
+        }
+        fail e.clone()
+    }
+}
+
+priv fn bad_path_reason(rel_path: str) -> Option<str> {
+    if rel_path.trim().is_empty() { return .Some("the path is empty") }
+    if rel_path.contains("\0") { return .Some("the path contains a NUL byte") }
+    if rel_path.starts_with("/") { return .Some("the path is absolute") }
+    let segments = rel_path.split("/")
+    for s in segments {
+        if s.trim().is_empty() { return .Some("the path has an empty segment") }
+        if s == ".." || s == "." { return .Some("the path has a `.` or `..` segment") }
+    }
+    if has_skipped_segment(segments) { return .Some("the vault does not list hidden files or `node_modules`") }
+    .None
+}
+
+priv struct SortRow {
+    entry: VaultEntry
+    /// The path segments in lower case. The last one has no note extension.
+    keys: Vec<str>
+}
+
+priv fn SortRow.new(rel: str, segments: Vec<str>, is_dir: bool) -> SortRow {
+    let name = if is_dir { segments[segments.len() - 1].clone() } else { display_name(rel) }
+    let keys = [s.lower() for s in segments]
+    keys[segments.len() - 1] = name.lower()
+    SortRow { entry: VaultEntry { rel: rel.clone(), name, is_dir, depth: segments.len() - 1 }, keys }
+}
+
+/// 0 for a folder, 1 for a note, 2 for another file, at one level of the path.
+priv fn SortRow.group(r: SortRow, level: u64) -> u64 {
+    if level + 1 < r.keys.len() || r.entry.is_dir { 0 } else if is_note_path(r.entry.rel) { 1 } else { 2 }
+}
+
+priv fn compare_rows(a: SortRow, b: SortRow) -> Ordering {
+    let shared = std.num.min(a.keys.len(), b.keys.len())
+    let a_raw = a.entry.rel.split("/")
+    let b_raw = b.entry.rel.split("/")
+    for i in 0..shared {
+        // Compare the raw segment too, so `A/` and `a/` do not mix their contents.
+        let order = a.group(i).cmp(b.group(i)).then(a.keys[i].cmp(b.keys[i])).then(a_raw[i].cmp(b_raw[i]))
+        if !(order is .Equal) { return order }
+    }
+    a.keys.len().cmp(b.keys.len())
+}
+
+priv fn Vault.from_entries(root: str, move entries: Vec<VaultEntry>) -> Vault {
     let index: Map<str, Vec<u64>> = Map.new()
     for i in 0..entries.len() {
         if entries[i].is_dir { continue }
@@ -27,66 +161,59 @@ pub fn scan_vault(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoErr
     Vault { root: root.clone(), entries, index }
 }
 
-/// Ranks notes by a fuzzy match on the path. An empty query gives the first notes.
-pub fn quick_switch(vault: Vault, query: str, limit: u64) -> Vec<SwitchMatch> {
-    let notes: Vec<u64> = []
-    let paths: Vec<str> = []
-    for i in 0..vault.entries.len() {
-        if !vault.entries[i].is_note() { continue }
-        notes.push(i)
-        paths.push(without_note_extension(vault.entries[i].rel))
-    }
-    let matcher = fuzzy.Matcher.new(.Smart)
-    let out: Vec<SwitchMatch> = []
-    for hit in matcher.rank_lines(query, paths, limit, .Fuzzy) {
-        let e: view VaultEntry = vault.entries[notes[hit.index]]
-        out.push(SwitchMatch { rel: e.rel.clone(), name: e.name.clone(), score: hit.score })
-    }
-    out
+priv fn single_file_vault(path: str) -> Vault {
+    let parts = path.split("/")
+    let rel = parts[parts.len() - 1].clone()
+    let entry = VaultEntry { name: display_name(rel), rel, is_dir: false, depth: 0 }
+    Vault.from_entries(std.path.parent(path) ?? ".", [entry])
 }
 
-/// Finds the file for a wikilink target without its `#heading` and `|alias`.
-/// The order is: path from the root, path from the folder of `from_rel`, then
-/// the name anywhere in the vault. The shortest path wins a tie.
-pub fn resolve_wikilink(vault: Vault, from_rel: str, target: str) -> Option<str> {
-    let wanted = target.trim()
-    if wanted.is_empty() { return .None }
-    let folder = std.path.parent(from_rel) ?? ""
-    if find_path(vault, wanted) is .Some(rel) { return .Some(rel.clone()) }
-    if find_path(vault, std.path.normalize(std.path.join(folder, wanted))) is .Some(rel) { return .Some(rel.clone()) }
-    let best: Option<str> = .None
-    if vault.index.get_view(without_note_extension(wanted).lower()) is .Some(hits) {
-        for k in 0..hits.len() {
-            let rel = vault.entries[hits[k]].rel.clone()
-            if best is .Some(b) && b.len() <= rel.len() { continue }
-            best = .Some(rel)
+/// A link counts as the file that it points to.
+priv fn is_file(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    if !(kind is .Symlink) { return kind is .File }
+    let target: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if target is .Ok(st) { st.kind is .File } else { false }
+}
+
+priv struct RankedNote { at: u64, score: i64, len: u64, name: str }
+
+priv const NAME_BONUS: i64 = 16
+
+priv fn score_note(mut matcher: fuzzy.Matcher, words: Vec<str>, e: VaultEntry) -> Option<i64> {
+    let path = without_note_extension(e.rel)
+    let total: i64 = 0
+    for word in words {
+        let in_path = matcher.score_only(word, path)
+        let in_name = matcher.score_only(word, e.name)
+        total += match (in_name, in_path) {
+            (.Some(n), .Some(p)) => std.num.max(n + NAME_BONUS, p)
+            (.Some(n), .None) => n + NAME_BONUS
+            (.None, .Some(p)) => p
+            (.None, .None) => { return .None }
         }
     }
-    best
+    .Some(total)
 }
 
-pub fn load_note(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    std.sys.Fs.read_text(path)?
-}
-
-/// Replaces the file in one step, so a crash cannot leave a partial note.
-pub fn save_note(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write_atomic(path, content)?
-}
-
-priv fn find_path(vault: Vault, wanted: str) -> Option<str> {
-    let as_note = "$wanted.md"
-    for e in vault.entries {
-        if !e.is_dir && (e.rel == wanted || e.rel == as_note) { return .Some(e.rel.clone()) }
+priv fn has_skipped_segment(segments: Vec<str>) -> bool {
+    for s in segments {
+        if is_skipped_name(s) { return true }
     }
-    .None
+    false
 }
 
-priv fn is_note_path(rel: str) -> bool { rel.lower().ends_with(".md") }
+/// `.git`, `.obsidian`, `.blood` and `.DS_Store` are hidden names.
+priv fn is_skipped_name(name: str) -> bool { name.starts_with(".") || name == "node_modules" }
 
-priv fn without_note_extension(rel: str) -> str {
-    if is_note_path(rel) { rel[..rel.len() - 3].clone() } else { rel.clone() }
+priv fn is_note_path(rel: str) -> bool { note_extension_len(rel) > 0 }
+
+/// The length of `.md` or `.markdown` at the end of the path, or 0.
+priv fn note_extension_len(rel: str) -> u64 {
+    let lower = rel.lower()
+    if lower.ends_with(".md") { 3 } else if lower.ends_with(".markdown") { 9 } else { 0 }
 }
+
+priv fn without_note_extension(rel: str) -> str { rel[..rel.len() - note_extension_len(rel)].clone() }
 
 priv fn display_name(rel: str) -> str {
     let parts = rel.split("/")

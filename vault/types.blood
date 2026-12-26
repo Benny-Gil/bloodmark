@@ -4,7 +4,7 @@ namespace bm.vault
 @derive(Eq, Show)
 pub struct VaultEntry {
     pub rel: str
-    /// The file name. A note has no `.md` extension here.
+    /// The file name. A note has no `.md` or `.markdown` extension here.
     pub name: str
     pub is_dir: bool
     /// 0 for an entry directly in the root.
@@ -21,7 +21,8 @@ pub struct SwitchMatch {
 
 pub struct Vault {
     pub root: str
-    /// Folders come before their contents, in path order.
+    /// A folder comes directly before its contents. In each folder the order is
+    /// folders, notes, other files. Each group is alphabetical and ignores case.
     pub entries: Vec<VaultEntry>
     /// Lower-case name to positions in `entries`. It holds files only.
     pub index: Map<str, Vec<u64>>
@@ -41,9 +42,37 @@ pub struct PollState {
     priv seen: Map<str, Option<FileStamp>> = Map.new()
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 priv struct FileStamp {
+    is_dir: bool
     modified_ns: i64
     len: u64
     inode: u64
+    /// The visible entries of a folder. Empty for a file.
+    names: Vec<str>
+}
+
+/// The result of one `load_embed` call.
+@derive(Eq, Show)
+pub enum EmbedLoad {
+    /// `chain` holds the open notes, outermost first, and ends with `rel`.
+    /// Pass `rel` and `chain` to `load_embed` for each embed in `content`.
+    Note { rel: str, content: str, chain: Vec<str> }
+    /// A file that is not a note, such as an image. `load_embed` does not read it.
+    Attachment(str)
+    /// No file matches the target.
+    Missing
+    /// The note at this path is already open in the chain.
+    Cycle(str)
+    /// The chain already holds the maximum number of embeds.
+    TooDeep
+    /// The file exists, but it is not readable UTF-8 text.
+    Unreadable(str)
+}
+
+/// `create_note` refuses a path that leaves the vault or that a scan hides.
+@derive(Eq, Show)
+pub struct BadNotePath {
+    pub path: str
+    pub reason: str
 }

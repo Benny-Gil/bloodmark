@@ -1,46 +1,291 @@
 namespace bm.vault
 
-priv fn sample_vault() -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all("/v/guides/deep")?
-    std.sys.write_text("/v/welcome.md", "# Welcome")?
-    std.sys.write_text("/v/guides/Setup.md", "# Setup")?
-    std.sys.write_text("/v/guides/deep/Setup.md", "# Deep")?
-    std.sys.write_text("/v/guides/logo.png", "png")?
-    std.sys.write_text("/v/.hidden.md", "no")?
+priv fn put(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)).ok() is .Some(folder) { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.write_text(path, content)?
+}
+
+/// Makes empty files below `/v` and scans them.
+priv fn vault_of(rels: Vec<str>) -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    for rel in rels { put("/v/$rel", "x")? }
     scan_vault("/v")?
 }
 
-test "scan_vault lists folders and files in path order" {
+priv fn rels_of(vault: Vault) -> Vec<str> { [e.rel.clone() for e in vault.entries] }
+
+priv fn sample_vault() -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    vault_of(["welcome.md", "guides/Setup.md", "guides/deep/Setup.md", "guides/logo.png", ".hidden.md"])?
+}
+
+test "scan_vault puts folders first, then notes, then other files" {
     provide { std.sys.MemFs } {
         let vault = sample_vault()?
-        let rels = [e.rel.clone() for e in vault.entries]
-        assert rels == ["guides", "guides/Setup.md", "guides/deep", "guides/deep/Setup.md", "guides/logo.png", "welcome.md"]
-        assert vault.entries[0].is_dir && vault.entries[0].depth == 0
-        assert vault.entries[1] == VaultEntry { rel: "guides/Setup.md", name: "Setup", is_dir: false, depth: 1 }
-        assert !vault.entries[4].is_note()
+        assert rels_of(vault) == ["guides", "guides/deep", "guides/deep/Setup.md", "guides/Setup.md", "guides/logo.png", "welcome.md"]
+        assert vault.entries[0] == VaultEntry { rel: "guides", name: "guides", is_dir: true, depth: 0 }
+        assert vault.entries[2] == VaultEntry { rel: "guides/deep/Setup.md", name: "Setup", is_dir: false, depth: 2 }
+        assert vault.entries[4].name == "logo.png" && !vault.entries[4].is_note()
         assert (try scan_vault("/missing")).is_err()
     }
 }
 
-test "quick_switch ranks notes and respects the limit" {
+test "scan_vault ignores case in the order and knows both note extensions" {
     provide { std.sys.MemFs } {
-        let vault = sample_vault()?
-        let hits = quick_switch(vault, "wel", 10)
-        assert hits.len() == 1
-        assert hits[0].rel == "welcome.md" && hits[0].name == "welcome"
-        assert quick_switch(vault, "setup", 1).len() == 1
-        assert quick_switch(vault, "", 10).len() == 3
+        let vault = vault_of(["b.md", "A.markdown", "a b.md", "C.MD", "Zoo/x.md", "alpha/x.md"])?
+        assert rels_of(vault) == ["alpha", "alpha/x.md", "Zoo", "Zoo/x.md", "A.markdown", "a b.md", "b.md", "C.MD"]
+        assert [e.name.clone() for e in vault.entries if e.is_note()] == ["x", "x", "A", "a b", "b", "C"]
     }
 }
 
-test "resolve_wikilink prefers paths, then the shortest matching name" {
+test "scan_vault skips tool folders at each level" {
     provide { std.sys.MemFs } {
-        let vault = sample_vault()?
-        assert resolve_wikilink(vault, "welcome.md", "setup") == .Some("guides/Setup.md")
-        assert resolve_wikilink(vault, "guides/deep/Setup.md", "Setup") == .Some("guides/deep/Setup.md")
-        assert resolve_wikilink(vault, "welcome.md", "guides/deep/Setup") == .Some("guides/deep/Setup.md")
-        assert resolve_wikilink(vault, "welcome.md", "guides/logo.png") == .Some("guides/logo.png")
-        assert resolve_wikilink(vault, "welcome.md", "nope") is .None
+        let vault = vault_of([
+            "note.md", ".git/a.md", ".obsidian/a.md", ".blood/a.md", "node_modules/a.md", ".DS_Store",
+            "sub/b.md", "sub/.git/a.md", "sub/.obsidian/a.md", "sub/.blood/a.md", "sub/node_modules/p/a.md", "sub/.DS_Store",
+        ])?
+        assert rels_of(vault) == ["sub", "sub/b.md", "note.md"]
+    }
+}
+
+test "scan_vault gives the same paths for a root with a slash at the end" {
+    provide { std.sys.MemFs } {
+        let _ = sample_vault()?
+        assert rels_of(scan_vault("/v/")?) == rels_of(scan_vault("/v")?)
+    }
+}
+
+test "scan_vault opens a single file" {
+    provide { std.sys.MemFs } {
+        let _ = sample_vault()?
+        let vault = scan_vault("/v/guides/Setup.md")?
+        assert vault.root == "/v/guides"
+        assert vault.entries == [VaultEntry { rel: "Setup.md", name: "Setup", is_dir: false, depth: 0 }]
+        assert load_note(std.path.join(vault.root, vault.entries[0].rel))? == "x"
+        assert resolve_wikilink(vault, "Setup.md", "setup") == .Some("Setup.md")
+        assert quick_switch(vault, "", 5).len() == 1
+    }
+}
+
+test "scan_vault works on the real disk, with links and a relative file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-vault")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/v/b.md", "b")?
+        put("$root/v/sub/a.md", "a")?
+        put("$root/outside.md", "o")?
+        std.sys.Fs.symlink("$root/outside.md", "$root/v/link.md")?
+        std.sys.Fs.symlink("$root/v", "$root/v/loop")?
+        std.sys.Fs.symlink("$root/gone.md", "$root/v/dangling.md")?
+        assert rels_of(scan_vault("$root/v")?) == ["sub", "sub/a.md", "b.md", "link.md"]
+        assert single_file_vault("b.md").entries[0].rel == "b.md"
+        assert std.path.join(single_file_vault("b.md").root, "b.md") == "b.md"
+    }
+}
+
+test "quick_switch lists notes alphabetically for an empty query" {
+    provide { std.sys.MemFs } {
+        let vault = vault_of(["zed.md", "sub/Mango.md", "Apple.md", "banana.markdown", "pic.png"])?
+        assert [m.name.clone() for m in quick_switch(vault, "", 10)] == ["Apple", "banana", "Mango", "zed"]
+        assert [m.name.clone() for m in quick_switch(vault, " \t ", 2)] == ["Apple", "banana"]
+        assert quick_switch(vault, "", 0).is_empty()
+        assert quick_switch(vault, "apple", 0).is_empty()
+    }
+}
+
+test "quick_switch ranks names above paths and leaves out folders" {
+    provide { std.sys.MemFs } {
+        let vault = vault_of(["setup/other.md", "guides/Setup.md", "guides/deep/Setup.md", "welcome.md", "setup.png"])?
+        let hits = quick_switch(vault, "setup", 10)
+        assert [m.rel.clone() for m in hits] == ["guides/Setup.md", "guides/deep/Setup.md", "setup/other.md"]
+        assert hits[0].score > hits[2].score
+        assert [m.rel.clone() for m in quick_switch(vault, "wlc", 10)] == ["welcome.md"]
+        assert [m.rel.clone() for m in quick_switch(vault, "WELCOME", 10)] == ["welcome.md"]
+        assert quick_switch(vault, "deep setup", 10)[0].rel == "guides/deep/Setup.md"
+        assert quick_switch(vault, "setup qqq", 10).is_empty()
+        assert quick_switch(vault, "setup", 1).len() == 1
+        assert quick_switch(vault, "qqq", 10).is_empty()
+    }
+}
+
+test "resolve_wikilink matches exact paths and ignores case" {
+    provide { std.sys.MemFs } {
+        let vault = vault_of(["folder/Note.md", "folder/Long.markdown", "folder/logo.png", "v1.2.md", "Émile.md"])?
+        for target in ["folder/Note", "folder/Note.md", "FOLDER/note", "/folder/note.MD", "Note", "note.md", " note "] {
+            assert resolve_wikilink(vault, "", target) == .Some("folder/Note.md")
+        }
+        assert resolve_wikilink(vault, "", "long") == .Some("folder/Long.markdown")
+        assert resolve_wikilink(vault, "", "folder/long.markdown") == .Some("folder/Long.markdown")
+        assert resolve_wikilink(vault, "", "logo.png") == .Some("folder/logo.png")
+        assert resolve_wikilink(vault, "", "v1.2") == .Some("v1.2.md")
+        assert resolve_wikilink(vault, "", "émile") == .Some("Émile.md")
+    }
+}
+
+test "resolve_wikilink drops the heading and the alias" {
+    provide { std.sys.MemFs } {
+        let vault = vault_of(["folder/Note.md"])?
+        for target in ["Note#Intro", "Note|shown", "folder/Note.md#A#B|shown", "Note#^block", "Note|a#b", "Note\\|cell", "Note #Intro"] {
+            assert resolve_wikilink(vault, "", target) == .Some("folder/Note.md")
+        }
+    }
+}
+
+test "resolve_wikilink gives none for an empty or missing target" {
+    provide { std.sys.MemFs } {
+        let vault = vault_of(["folder/Note.md"])?
+        for target in ["", "  ", "#Intro", "|shown", "/", ".", "..", "folder", "folder/", "nope", "wrong/Note", "ote", "../../Note", "Note.markdown"] {
+            assert resolve_wikilink(vault, "folder/x.md", target) is .None
+        }
+        assert resolve_wikilink(scan_vault("/v/folder/Note.md")?, "", "nope") is .None
+    }
+}
+
+test "resolve_wikilink prefers the nearest note, then the shortest path" {
+    provide { std.sys.MemFs } {
+        let vault = vault_of(["a/Setup.md", "a/b/Setup.md", "a/b/c/x.md", "a/b/c/d/Setup.md", "long-name/y.md", "z/z/z/Only.md", "q/z/Only.md"])?
+        assert resolve_wikilink(vault, "a/x.md", "setup") == .Some("a/Setup.md")
+        assert resolve_wikilink(vault, "a/b/x.md", "Setup") == .Some("a/b/Setup.md")
+        assert resolve_wikilink(vault, "a/b/c/x.md", "Setup") == .Some("a/b/Setup.md")
+        assert resolve_wikilink(vault, "long-name/y.md", "Setup") == .Some("a/Setup.md")
+        assert resolve_wikilink(vault, "", "only") == .Some("q/z/Only.md")
+        // The start of a folder name is not a parent folder.
+        assert resolve_wikilink(vault, "ab/x.md", "Setup") == .Some("a/Setup.md")
+    }
+}
+
+test "resolve_wikilink handles paths that start at the current folder" {
+    provide { std.sys.MemFs } {
+        let vault = vault_of(["Note.md", "a/Note.md", "a/b/Note.md", "x/a/Note.md"])?
+        assert resolve_wikilink(vault, "a/b/x.md", "./Note") == .Some("a/b/Note.md")
+        assert resolve_wikilink(vault, "a/b/x.md", "../Note") == .Some("a/Note.md")
+        assert resolve_wikilink(vault, "a/b/x.md", "/Note") == .Some("Note.md")
+        assert resolve_wikilink(vault, "x/y.md", "a/Note") == .Some("a/Note.md")
+        assert resolve_wikilink(vault, "", "b/Note") == .Some("a/b/Note.md")
+    }
+}
+
+test "load_embed loads a direct and a nested embed" {
+    provide { std.sys.MemFs } {
+        put("/v/a.md", "![[b]]")?
+        put("/v/sub/b.md", "![[c#Part|shown]]")?
+        put("/v/sub/c.md", "end")?
+        put("/v/pic.png", "png")?
+        let vault = scan_vault("/v")?
+        let first = load_embed(vault, "a.md", "b", [], MAX_EMBED_DEPTH)
+        assert first == .Note { rel: "sub/b.md", content: "![[c#Part|shown]]", chain: ["a.md", "sub/b.md"] }
+        let second = load_embed(vault, "sub/b.md", "c#Part|shown", ["a.md", "sub/b.md"], MAX_EMBED_DEPTH)
+        assert second == .Note { rel: "sub/c.md", content: "end", chain: ["a.md", "sub/b.md", "sub/c.md"] }
+        assert load_embed(vault, "a.md", "pic.png", [], MAX_EMBED_DEPTH) == .Attachment("pic.png")
+        assert load_embed(vault, "a.md", "nope", [], MAX_EMBED_DEPTH) == .Missing
+    }
+}
+
+/// Follows `![[next]]` links in notes that hold only the target name.
+priv fn follow(vault: Vault, start: str, target: str, max_depth: u64) -> (u64, EmbedLoad) needs { std.sys.Fs } {
+    let from = start.clone()
+    let next = target.clone()
+    let chain: Vec<str> = []
+    let loaded: u64 = 0
+    loop {
+        let got = load_embed(vault, from, next, chain, max_depth)
+        if got is .Note { rel, content, chain: open } {
+            loaded += 1
+            from = rel.clone()
+            next = content.clone()
+            chain = open.clone()
+        } else {
+            return (loaded, got)
+        }
+    }
+}
+
+test "load_embed stops a cycle and a long chain" {
+    provide { std.sys.MemFs } {
+        put("/v/a.md", "b")?
+        put("/v/b.md", "a")?
+        put("/v/self.md", "self")?
+        for i in 0..9 { put("/v/n$i.md", "n${i + 1}")? }
+        let vault = scan_vault("/v")?
+        assert follow(vault, "a.md", "b", 5) == (1, .Cycle("a.md"))
+        assert follow(vault, "self.md", "self", 5) == (0, .Cycle("self.md"))
+        assert follow(vault, "n0.md", "n1", 3) == (3, .TooDeep)
+        assert follow(vault, "n0.md", "n1", 0) == (0, .TooDeep)
+        // An embed that is not in the chain, such as the one before it, is not a cycle.
+        assert load_embed(vault, "a.md", "n8", ["a.md"], 5) is .Note { .. }
+        assert load_embed(vault, "a.md", "n8", ["a.md", "n8.md"], 5) == .Cycle("n8.md")
+    }
+}
+
+test "load_embed reports a file that is gone or is not text" {
+    provide { std.sys.MemFs } {
+        put("/v/gone.md", "x")?
+        put("/v/bad.md", "x")?
+        let vault = scan_vault("/v")?
+        std.sys.Fs.remove("/v/gone.md")?
+        std.sys.Fs.write("/v/bad.md", [255, 254])?
+        assert load_embed(vault, "a.md", "gone", [], 5) == .Unreadable("gone.md")
+        assert load_embed(vault, "a.md", "bad", [], 5) == .Unreadable("bad.md")
+    }
+}
+
+test "create_note adds the extension and the folders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        assert create_note("/v", "Plain", "# Hi")? == "Plain.md"
+        assert create_note("/v", "x/y/Deep.md", "deep")? == "x/y/Deep.md"
+        assert create_note("/v", "Other.markdown", "")? == "Other.markdown"
+        assert create_note("/v", "v1.2", "")? == "v1.2.md"
+        assert load_note("/v/Plain.md")? == "# Hi"
+        assert load_note("/v/x/y/Deep.md")? == "deep"
+        assert rels_of(scan_vault("/v")?) == ["x", "x/y", "x/y/Deep.md", "Other.markdown", "Plain.md", "v1.2.md"]
+    }
+}
+
+priv fn refuses(rel: str) -> bool needs { std.sys.Fs } {
+    try { let _ = create_note("/v", rel, "bad")?; false } catch {
+        BadNotePath { .. } => true
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "create_note refuses a path outside the vault or a hidden path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        for rel in ["", "  ", "/etc/x", "../x", "a/../../x", "a/..", "./x", "a//b", "a/", "a/ /b", "a\0b", ".md", ".git/x", "node_modules/x"] {
+            assert refuses(rel)
+        }
+        assert std.sys.Fs.list("/v")?.is_empty()
+        assert !std.sys.Fs.exists("/x.md")?
+    }
+}
+
+test "create_note keeps an existing file" {
+    provide { std.sys.MemFs } {
+        put("/v/a.md", "old")?
+        let kind = try { let _ = create_note("/v", "a", "new")?; "created" } catch {
+            std.sys.IoError { kind, .. } => if kind is .Exists { "exists" } else { "other" }
+            BadNotePath { .. } => "bad path"
+        }
+        assert kind == "exists"
+        assert load_note("/v/a.md")? == "old"
+    }
+}
+
+test "create_note does not follow a link out of the vault" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-create")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/v")?
+        std.sys.Fs.make_dir_all("$root/out")?
+        std.sys.Fs.symlink("$root/out", "$root/v/link")?
+        let refused = try { let _ = create_note("$root/v", "link/sub/x", "bad")?; false } catch {
+            BadNotePath { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert refused
+        assert std.sys.Fs.list("$root/out")?.is_empty()
+        assert create_note("$root/v", "ok/x", "good")? == "ok/x.md"
     }
 }
 
@@ -49,6 +294,24 @@ test "save_note and load_note keep the text" {
         let _ = sample_vault()?
         save_note("/v/welcome.md", "# Olá\n")?
         assert load_note("/v/welcome.md")? == "# Olá\n"
+        assert std.sys.Fs.list("/v")?.len() == 3
+        assert (try save_note("/none/x.md", "text")).is_err()
+    }
+}
+
+test "save_note keeps a link and the permissions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/real.md", "old")?
+        std.sys.Fs.symlink("$root/real.md", "$root/link.md")?
+        let mode = std.sys.Fs.stat("$root/real.md")?.mode
+        save_note("$root/link.md", "new")?
+        assert std.sys.Fs.stat("$root/link.md")?.kind is .Symlink
+        assert load_note("$root/real.md")? == "new"
+        assert std.sys.Fs.stat("$root/real.md")?.mode == mode
+        assert std.sys.Fs.list(root)?.len() == 2
     }
 }
 
@@ -71,5 +334,54 @@ test "poll_changed reports external edits and accepts own saves" {
         state.accept("/v/welcome.md")
         std.sys.Fs.remove("/v/new.md")?
         assert poll_changed(mut state, paths) == [Change { path: "/v/new.md", kind: .Removed }]
+    }
+}
+
+test "mark_saved hides only the save of the app on the real disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-poll")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let note = "$root/a.md"
+        put(note, "one")?
+        let state = PollState.new()
+        let paths: Vec<str> = [root.clone(), note.clone()]
+        assert poll_changed(mut state, paths).is_empty()
+
+        save_note(note, "two")?
+        mark_saved(mut state, note)
+        assert poll_changed(mut state, paths).is_empty()
+
+        // The same length, so only the time and the inode can show the edit.
+        std.sys.write_text(note, "six")?
+        assert poll_changed(mut state, paths) == [Change { path: note.clone(), kind: .Modified }]
+
+        put("$root/b.md", "new")?
+        assert poll_changed(mut state, paths) == [Change { path: root.clone(), kind: .Modified }]
+        put("$root/.DS_Store", "new")?
+        assert poll_changed(mut state, paths).is_empty()
+
+        std.sys.Fs.remove(note)?
+        assert poll_changed(mut state, paths) == [
+            Change { path: root.clone(), kind: .Modified },
+            Change { path: note.clone(), kind: .Removed },
+        ]
+    }
+}
+
+test "poll_changed sees an edit in place and the target of a link" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/real.md", "one")?
+        std.sys.Fs.symlink("$root/real.md", "$root/link.md")?
+        let state = PollState.new()
+        let paths: Vec<str> = ["$root/link.md"]
+        assert poll_changed(mut state, paths).is_empty()
+        let fd = std.sys.Fs.open("$root/real.md", .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, " two")?
+        assert poll_changed(mut state, paths) == [Change { path: "$root/link.md", kind: .Modified }]
     }
 }
