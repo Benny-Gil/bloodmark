@@ -15,6 +15,19 @@ test "layout_mermaid draws flowcharts and sequence diagrams" {
     assert seq is .Ready(scene) && scene.labels.len() > 0
 }
 
+test "layout_mermaid draws state diagrams and pie charts" {
+    let state = layout_mermaid("stateDiagram-v2\n  [*] --> Idle\n  Idle --> Busy: start\n  Busy --> [*]\n", .Dark, 600.0)
+    let .Ready(state_scene) = state else { assert false; return }
+    assert state_scene.kind is .State
+    assert state_scene.nodes.len() > 0
+    assert state_scene.width > 0.0 && state_scene.height > 0.0
+    let pie = layout_mermaid("pie title Pets\n  \"Dogs\" : 386\n  \"Cats\" : 85\n  \"Birds\" : 15\n", .Light, 600.0)
+    let .Ready(pie_scene) = pie else { assert false; return }
+    assert pie_scene.kind is .Pie
+    assert pie_scene.width > 0.0 && pie_scene.height > 0.0
+    assert pie_scene.labels.len() > 0
+}
+
 test "layout_mermaid turns invalid source into a message" {
     assert layout_mermaid("", .Dark, 600.0) is .Failed { .. }
     let bad = layout_mermaid("flowchart TD\n  A[Start --> B\n", .Dark, 600.0)
@@ -22,6 +35,48 @@ test "layout_mermaid turns invalid source into a message" {
     assert !message.is_empty()
     assert line == 2
     assert layout_mermaid("gantt\n  title x\n", .Dark, 600.0) is .Failed { .. }
+    let bad_state = layout_mermaid("stateDiagram-v2\n  -->\n", .Dark, 600.0)
+    assert bad_state is .Failed { .. }
+    let bad_pie = layout_mermaid("pie\n  \"Dogs\" :\n", .Light, 600.0)
+    assert bad_pie is .Failed { .. }
+}
+
+test "layout_mermaid recovers from oversized input" {
+    let src = "flowchart TD\n"
+    while src.len() <= mermaid.DEFAULT_MAX_INPUT_BYTES {
+        src.push("  NodeA --> NodeB\n")
+    }
+    let over = layout_mermaid(src, .Dark, 600.0)
+    let .Failed { message, .. } = over else { assert false; return }
+    assert !message.is_empty()
+}
+
+test "layout_mermaid uses distinct Dark and Light palettes" {
+    let dark = layout_mermaid("flowchart TD\n  A[Start] --> B[End]\n", .Dark, 600.0)
+    let light = layout_mermaid("flowchart TD\n  A[Start] --> B[End]\n", .Light, 600.0)
+    let .Ready(ds) = dark else { assert false; return }
+    let .Ready(ls) = light else { assert false; return }
+    assert ds.labels.len() > 0 && ls.labels.len() > 0
+    assert ds.labels[0].color != ls.labels[0].color
+    assert ds.labels[0].color.r > ls.labels[0].color.r
+}
+
+test "layout_mermaid respects max_width and clamps a tiny width" {
+    let src = "flowchart LR\n  A[Alpha] --> B[Beta] --> C[Gamma] --> D[Delta] --> E[Epsilon]\n"
+    let narrow = layout_mermaid(src, .Dark, 200.0)
+    let wide = layout_mermaid(src, .Dark, 800.0)
+    let .Ready(ns) = narrow else { assert false; return }
+    let .Ready(ws) = wide else { assert false; return }
+    assert ns.width <= ws.width
+    assert ns.fit_scale > 0.0 && ws.fit_scale > 0.0
+    let tiny = layout_mermaid("flowchart TD\n  A --> B\n", .Light, 8.0)
+    let .Ready(ts) = tiny else { assert false; return }
+    assert ts.fit_scale == 1.0
+    assert ts.width > 0.0
+    let nanw = layout_mermaid("flowchart TD\n  A --> B\n", .Dark, std.f32.NAN)
+    assert nanw is .Ready(_)
+    let zero = layout_mermaid("flowchart TD\n  A --> B\n", .Dark, 0.0)
+    assert zero is .Ready(_)
 }
 
 test "highlight_code covers each line with spans" {
@@ -38,10 +93,121 @@ test "highlight_code covers each line with spans" {
     }
 }
 
+test "highlight_code uses more than three colors on Dark and Light" {
+    let src = "fn add(x: i32) -> i32 { let s = \"hi\"; 42 } // c\n"
+    let dark = highlight_code("rust", src, .Dark)
+    let light = highlight_code("rust", src, .Light)
+    assert unique_colors(dark) > 3
+    assert unique_colors(light) > 3
+    assert dark[0].spans[0].color != light[0].spans[0].color
+}
+
+test "highlight_code accepts language aliases" {
+    assert_highlights("rs", "fn main() {}\n")
+    assert_highlights("typescript", "const x: number = 1\n")
+    assert_highlights("ts", "const x: number = 1\n")
+    assert_highlights("javascript", "const x = 1\n")
+    assert_highlights("js", "const x = 1\n")
+    assert_highlights("python", "def f(x):\n    return 'a'\n")
+    assert_highlights("py", "def f(x):\n    return 'a'\n")
+    assert_highlights("blood", "pub fn add(a: u64) -> u64 { a + 1 }\n")
+    assert_highlights("json", "{\"a\": 1, \"b\": true}\n")
+    assert_highlights("sql", "SELECT id FROM t WHERE n = 1\n")
+    assert_highlights("bash", "echo hello # hi\n")
+    assert_highlights("sh", "echo hello # hi\n")
+    assert_highlights("zsh", "echo hello # hi\n")
+    assert_highlights("yaml", "name: app\n")
+    assert_highlights("yml", "name: app\n")
+    assert_highlights("toml", "name = \"app\"\n")
+    assert_highlights("cpp", "int main() { return 0; }\n")
+    assert_highlights("hpp", "int main() { return 0; }\n")
+}
+
+test "highlight_code falls back to one span for unknown languages" {
+    let unk = highlight_code("not-a-lang", "hello world\n", .Dark)
+    assert unk.len() == 1
+    assert unk[0].text == "hello world"
+    assert unk[0].spans.len() == 1
+    assert unk[0].spans[0].start == 0
+    assert unk[0].spans[0].end == unk[0].text.len()
+    let empty = highlight_code("", "plain text\n", .Light)
+    assert empty[0].text == "plain text"
+    assert empty[0].spans.len() == 1
+    let md = highlight_code("markdown", "# Title\n", .Dark)
+    assert md[0].text == "# Title"
+    assert md[0].spans.len() == 1
+    let go = highlight_code("go", "func main() {}\n", .Dark)
+    assert go[0].text == "func main() {}"
+    assert go[0].spans.len() == 1
+}
+
 test "render_math lays out a formula and reports bad source" {
     let ok = render_math("E = mc^2", false, .Dark)
     let .Ready { layout, .. } = ok else { assert false; return }
     assert layout.width > 0.0 && layout.items.len() > 0
     assert render_math("\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}", true, .Dark) is .Ready { .. }
     assert render_math("\\frac{1}{", true, .Light) is .Failed { .. }
+}
+
+test "render_math lays out Greek, fractions, scripts, roots and matrices" {
+    assert_math_ready("\\alpha + \\beta + \\gamma", false)
+    assert_math_ready("\\frac{a}{b}", true)
+    assert_math_ready("x_i^2 + y_j^3", false)
+    assert_math_ready("\\sqrt{x} + \\sqrt[3]{y}", false)
+    assert_math_ready("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}", true)
+    let inline = render_math("\\sum_{i=1}^{n} i", false, .Dark)
+    let display = render_math("\\sum_{i=1}^{n} i", true, .Dark)
+    let .Ready { layout: ib, ink: dark_ink } = inline else { assert false; return }
+    let .Ready { layout: db, ink: _ } = display else { assert false; return }
+    assert db.height > ib.height
+    let light = render_math("\\sum_{i=1}^{n} i", true, .Light)
+    let .Ready { ink: light_ink, .. } = light else { assert false; return }
+    assert dark_ink != light_ink
+}
+
+test "render_math recovers from malformed and unsupported TeX" {
+    let bad = render_math("\\frac{1}{", true, .Light)
+    let .Failed { tex, message } = bad else { assert false; return }
+    assert tex == "\\frac{1}{"
+    assert !message.is_empty()
+    let unk = render_math("\\notacommand{x} + \\alpha", false, .Dark)
+    let .Failed { tex: src, message: msg } = unk else { assert false; return }
+    assert src == "\\notacommand{x} + \\alpha"
+    assert !msg.is_empty()
+    assert pretty_math("\\alpha + \\beta").contains("α")
+    assert pretty_math("\\frac{a}{b}").contains("/")
+    assert pretty_math("x^2").contains("²")
+}
+
+priv fn unique_colors(lines: Vec<HighlightedLine>) -> u64 {
+    let seen: Vec<color.Rgba> = []
+    for line in lines {
+        for s in line.spans {
+            if !seen.contains(s.color) { seen.push(s.color) }
+        }
+    }
+    seen.len()
+}
+
+priv fn assert_highlights(lang: str, code: str) {
+    let lines = highlight_code(lang, code, .Dark)
+    assert lines.len() > 0
+    let rebuilt = ""
+    for line in lines {
+        rebuilt.push(line.text)
+        let at: u64 = 0
+        for s in line.spans {
+            assert s.start == at
+            at = s.end
+        }
+        assert at == line.text.len()
+    }
+    assert rebuilt.len() > 0
+}
+
+priv fn assert_math_ready(tex: str, display: bool) {
+    let rendered = render_math(tex, display, .Dark)
+    let .Ready { layout, .. } = rendered else { assert false; return }
+    assert layout.width > 0.0
+    assert layout.items.len() > 0
 }

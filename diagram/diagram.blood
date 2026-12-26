@@ -6,7 +6,14 @@ const MATH_INLINE_PT: f32 = 15.0
 const MATH_DISPLAY_PT: f32 = 18.0
 
 pub fn layout_mermaid(src: str, theme: DiagramTheme, max_width: f32) -> MermaidRender {
-    let style = mermaid.Style { max_width, ..mermaid_style(theme) }
+    if src.len() > mermaid.DEFAULT_MAX_INPUT_BYTES {
+        return MermaidRender.Failed {
+            message: "The diagram is larger than the limit of ${mermaid.DEFAULT_MAX_INPUT_BYTES}.",
+            line: 1,
+            col: 1,
+        }
+    }
+    let style = mermaid_style(theme, max_width)
     try {
         let diagram = mermaid.parse(src)?
         MermaidRender.Ready(mermaid.layout(diagram, style)?)
@@ -16,13 +23,14 @@ pub fn layout_mermaid(src: str, theme: DiagramTheme, max_width: f32) -> MermaidR
 }
 
 pub fn highlight_code(lang: str, code: str, theme: DiagramTheme) -> Vec<HighlightedLine> {
+    if !syntax_supported(lang) { return plain_highlight(code, theme) }
     let lexer = syntax.start(lang)
     let out: Vec<HighlightedLine> = []
     for line in code.lines() {
         let runs: Vec<syntax.Span> = []
         syntax.lex_line(mut lexer, line, mut runs)
         let spans = [CodeSpan { start: r.start, end: r.end, tone: r.tone, color: tone_color(r.tone, theme) } for r in runs]
-        out.push(HighlightedLine { text: line.clone(), spans })
+        out.push(HighlightedLine { text: line.clone(), spans: cover_line(line, move spans, theme) })
     }
     out
 }
@@ -30,15 +38,13 @@ pub fn highlight_code(lang: str, code: str, theme: DiagramTheme) -> Vec<Highligh
 pub fn render_math(tex: str, display: bool, theme: DiagramTheme) -> MathRender {
     let options = if display { math.tex.LayoutOptions.display(MATH_DISPLAY_PT) } else { math.tex.LayoutOptions.inline(MATH_INLINE_PT) }
     try {
-        MathRender.Ready { layout: math.tex.typeset(tex, options)?, ink: mermaid_style(theme).text }
+        let doc = math.tex.parse(tex)?
+        let boxed = math.tex.layout(doc, options, math.tex.FallbackMetrics.new())?
+        MathRender.Ready { layout: boxed, ink: math_ink(theme) }
     } catch {
-        math.tex.Error.Parse { error } => MathRender.Failed { tex: tex.clone(), message: "LaTeX error at byte ${error.offset}" }
-        math.tex.Error.Layout { .. } => MathRender.Failed { tex: tex.clone(), message: "The formula is too large to draw." }
+        math.tex.ParseError { kind, offset } => MathRender.Failed { tex: tex.clone(), message: math_parse_message(kind, offset, tex) }
+        math.tex.LayoutError { kind, .. } => MathRender.Failed { tex: tex.clone(), message: math_layout_message(kind, tex) }
     }
-}
-
-priv fn mermaid_style(theme: DiagramTheme) -> mermaid.Style {
-    match theme { .Dark => mermaid.Style.dark(), .Light => mermaid.Style.light() }
 }
 
 priv fn mermaid_message(e: mermaid.Error) -> str {
@@ -50,12 +56,73 @@ priv fn mermaid_message(e: mermaid.Error) -> str {
     }
 }
 
-/// Stage 1 palette. Stage 2 extends it to every tone.
-priv fn tone_color(tone: syntax.Tone, theme: DiagramTheme) -> color.Rgba {
-    let style = mermaid_style(theme)
-    match tone {
-        .Comment => style.muted
-        .Keyword | .StringLit | .Number | .Type | .Function => style.node_border
-        _ => style.text
+/// `pkg/syntax` maps unknown names to `Lang.Plain`. Those names get one span.
+priv fn syntax_supported(lang: str) -> bool {
+    let key = lang.trim()
+    if key.is_empty() { return false }
+    !(syntax.lang_from_name(key) is .Plain)
+}
+
+priv fn plain_highlight(code: str, theme: DiagramTheme) -> Vec<HighlightedLine> {
+    let color = tone_color(.Plain, theme)
+    let out: Vec<HighlightedLine> = []
+    for line in code.lines() {
+        let spans: Vec<CodeSpan> = []
+        spans.push(CodeSpan { start: 0, end: line.len(), tone: .Plain, color })
+        out.push(HighlightedLine { text: line.clone(), spans })
     }
+    out
+}
+
+/// Fills a gap so the spans cover the line even if the lexer emits none.
+priv fn cover_line(line: str, move spans: Vec<CodeSpan>, theme: DiagramTheme) -> Vec<CodeSpan> {
+    if spans.is_empty() {
+        let filled: Vec<CodeSpan> = []
+        filled.push(CodeSpan { start: 0, end: line.len(), tone: .Plain, color: tone_color(.Plain, theme) })
+        return filled
+    }
+    spans
+}
+
+priv fn math_parse_message(kind: math.tex.ParseErrorKind, offset: u64, tex: str) -> str {
+    let pretty = pretty_math(tex)
+    let reason = match kind {
+        .InputTooLarge => "The formula is larger than the input limit."
+        .TooManyTokens => "The formula has too many tokens."
+        .TooManyNodes => "The formula has too many nodes."
+        .DepthExceeded => "The formula is nested too deeply."
+        .TooManyMatrixCells => "The formula has too many matrix cells."
+        .InvalidUtf8 => "The formula is not valid UTF-8."
+        .UnexpectedEof => "The formula ends too early."
+        .UnexpectedToken => "The formula has an unexpected token."
+        .UnclosedGroup => "The formula has an unclosed group."
+        .UnmatchedRight => "The formula has an unmatched closing delimiter."
+        .UnclosedLeft => "The formula has an unclosed left delimiter."
+        .InvalidDelimiter => "The formula has an invalid delimiter."
+        .DoubleScript => "The formula has a double subscript or superscript."
+        .MissingArgument => "The formula is missing a command argument."
+        .UnknownCommand => "The formula uses an unsupported LaTeX command."
+        .UnknownEnvironment => "The formula uses an unsupported environment."
+        .MismatchedEnvironment => "The formula has a mismatched environment."
+        .UnclosedEnvironment => "The formula has an unclosed environment."
+        .UnexpectedAlignment => "The formula has an unexpected alignment mark."
+        .InvalidDimension => "The formula has an invalid dimension."
+        .InvalidColumnFormat => "The formula has an invalid column format."
+        .InvalidColor => "The formula has an invalid color."
+        .DuplicateTag => "The formula has a duplicate tag."
+        .InvalidMacro => "The formula has an invalid macro."
+        .MacroLimitExceeded => "The formula exceeds the macro limit."
+    }
+    "$pretty ($reason at byte $offset)"
+}
+
+priv fn math_layout_message(kind: math.tex.LayoutErrorKind, tex: str) -> str {
+    let pretty = pretty_math(tex)
+    let reason = match kind {
+        .InvalidFontSize => "The formula font size is invalid."
+        .InvalidDocument => "The formula document is invalid."
+        .LimitExceeded => "The formula is too large to draw."
+        .NonFinite => "The formula layout produced a non-finite size."
+    }
+    "$pretty ($reason)"
 }

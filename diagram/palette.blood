@@ -1,0 +1,113 @@
+/// Theme palettes for Mermaid scenes and syntax tones.
+/// Colors are linear sRGB, matching `ui.Color`.
+namespace bm.diagram
+
+priv const MIN_MERMAID_WIDTH: f32 = 160.0
+priv const DEFAULT_MERMAID_WIDTH: f32 = 680.0
+
+/// Builds a Mermaid style for `theme` and clamps `max_width` to a usable range.
+priv fn mermaid_style(theme: DiagramTheme, max_width: f32) -> mermaid.Style {
+    let width = clamp_mermaid_width(max_width)
+    let wrap = mermaid_wrap_width(width)
+    match theme {
+        .Dark => mermaid.Style {
+            text: color.from_rgba_u32(0xf0f6fcff),
+            muted: color.from_rgba_u32(0xb1bac4ff),
+            surface: color.from_rgba_u32(0x0b0f14ff),
+            surface_border: color.from_rgba_u32(0x3d444dff),
+            node_fill: color.from_rgba_u32(0x1c2330ff),
+            node_border: color.from_rgba_u32(0x79c0ffff),
+            line: color.from_rgba_u32(0xa8b3c0ff),
+            cluster_fill: color.from_rgba_u32(0x1c2330b3),
+            cluster_border: color.from_rgba_u32(0x6e7681ff),
+            label_bg: color.from_rgba_u32(0x0b0f14f0),
+            title_font_pt: 15.0,
+            max_width: width,
+            wrap_width: wrap,
+        }
+        .Light => mermaid.Style {
+            text: color.from_rgba_u32(0x0d1117ff),
+            muted: color.from_rgba_u32(0x424a53ff),
+            surface: color.from_rgba_u32(0xffffffff),
+            surface_border: color.from_rgba_u32(0x8c959fff),
+            node_fill: color.from_rgba_u32(0xf6f8faff),
+            node_border: color.from_rgba_u32(0x0550aeff),
+            line: color.from_rgba_u32(0x424a53ff),
+            cluster_fill: color.from_rgba_u32(0xeef2f6ff),
+            cluster_border: color.from_rgba_u32(0x8c959fff),
+            label_bg: color.from_rgba_u32(0xfffffff2),
+            title_font_pt: 15.0,
+            max_width: width,
+            wrap_width: wrap,
+        }
+    }
+}
+
+/// The ink color for math that has no per-item color.
+priv fn math_ink(theme: DiagramTheme) -> color.Rgba {
+    mermaid_style(theme, DEFAULT_MERMAID_WIDTH).text
+}
+
+/// Maps a syntax tone to a Dark or Light color.
+priv fn tone_color(tone: syntax.Tone, theme: DiagramTheme) -> color.Rgba {
+    match theme {
+        .Dark => dark_tone(tone)
+        .Light => light_tone(tone)
+    }
+}
+
+priv fn dark_tone(tone: syntax.Tone) -> color.Rgba {
+    match tone {
+        .Keyword => color.from_rgba_u32(0xff7b72ff)
+        .Type => color.from_rgba_u32(0x79c0ffff)
+        .StringLit => color.from_rgba_u32(0xa5d6ffff)
+        .Number => color.from_rgba_u32(0xf2cc60ff)
+        .Comment => color.from_rgba_u32(0x8b949eff)
+        .Function => color.from_rgba_u32(0xd2a8ffff)
+        .Operator => color.from_rgba_u32(0xffa657ff)
+        .Punctuation => color.from_rgba_u32(0xc9d1d9ff)
+        .Constant => color.from_rgba_u32(0x79c0ffff)
+        .Property => color.from_rgba_u32(0xe5c07bff)
+        .Parameter => color.from_rgba_u32(0xffa657ff)
+        .Variable => color.from_rgba_u32(0xe6edf3ff)
+        .Info => color.from_rgba_u32(0x7ee787ff)
+        .Addition => color.from_rgba_u32(0x3fb950ff)
+        .Deletion => color.from_rgba_u32(0xf85149ff)
+        .Plain | .Space => color.from_rgba_u32(0xe6edf3ff)
+    }
+}
+
+priv fn light_tone(tone: syntax.Tone) -> color.Rgba {
+    match tone {
+        .Keyword => color.from_rgba_u32(0xcf222eff)
+        .Type => color.from_rgba_u32(0x0550aeff)
+        .StringLit => color.from_rgba_u32(0x0a3069ff)
+        .Number => color.from_rgba_u32(0x953800ff)
+        .Comment => color.from_rgba_u32(0x6e7781ff)
+        .Function => color.from_rgba_u32(0x8250dfff)
+        .Operator => color.from_rgba_u32(0xbc4c00ff)
+        .Punctuation => color.from_rgba_u32(0x24292fff)
+        .Constant => color.from_rgba_u32(0x0550aeff)
+        .Property => color.from_rgba_u32(0x953800ff)
+        .Parameter => color.from_rgba_u32(0xbc4c00ff)
+        .Variable => color.from_rgba_u32(0x1f2328ff)
+        .Info => color.from_rgba_u32(0x1a7f37ff)
+        .Addition => color.from_rgba_u32(0x1a7f37ff)
+        .Deletion => color.from_rgba_u32(0xcf222eff)
+        .Plain | .Space => color.from_rgba_u32(0x1f2328ff)
+    }
+}
+
+priv fn clamp_mermaid_width(max_width: f32) -> f32 {
+    if !std.f32.is_finite(max_width) || max_width <= 0.0 { return DEFAULT_MERMAID_WIDTH }
+    if max_width < MIN_MERMAID_WIDTH { return MIN_MERMAID_WIDTH }
+    if max_width > mermaid.MAX_CANVAS_DIM { return mermaid.MAX_CANVAS_DIM }
+    max_width
+}
+
+priv fn mermaid_wrap_width(max_width: f32) -> f32 {
+    let proposed = max_width * 0.45
+    if proposed < 80.0 { return 80.0 }
+    if proposed > 240.0 { return 240.0 }
+    proposed
+}
