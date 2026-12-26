@@ -1,0 +1,98 @@
+/// Colors and fonts. The window and the preview read them from here only.
+namespace bm.app
+
+/// `main` registers these faces, because the system font has no italic slot in `ui`.
+pub const FACE_ITALIC: u8 = 16
+pub const FACE_BOLD_ITALIC: u8 = 17
+pub const FACE_MATH: u8 = 18
+
+pub const MONO_PT: f32 = 13.0
+
+@derive(Copy)
+pub struct Look {
+    pub dark: bool
+    pub theme: ui.tokens.Theme
+    pub bg: ui.Color
+    pub panel: ui.Color
+    pub raised: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub faint: ui.Color
+    pub accent: ui.Color
+    pub on_accent: ui.Color
+    pub link: ui.Color
+    pub mark: ui.Color
+    pub select: ui.Color
+    pub danger: ui.Color
+}
+
+pub fn Look.of(dark: bool) -> Look {
+    if dark {
+        Look {
+            dark
+            theme: .Dark
+            bg: rgb(0x17181C)
+            panel: rgb(0x1E2025)
+            raised: rgb(0x272A31)
+            border: rgb(0x343842)
+            text: rgb(0xE6E7EB)
+            muted: rgb(0x9CA1AE)
+            faint: rgb(0x666C7A)
+            accent: rgb(0xE5566A)
+            on_accent: rgb(0x17181C)
+            link: rgb(0x7FB2F5)
+            mark: rgb(0x6B5A1E)
+            select: rgb(0x36486B)
+            danger: rgb(0xF07A6A)
+        }
+    } else {
+        Look {
+            dark
+            theme: .Light
+            bg: rgb(0xFFFFFF)
+            panel: rgb(0xF5F5F7)
+            raised: rgb(0xEBECEF)
+            border: rgb(0xD6D8DE)
+            text: rgb(0x1E2026)
+            muted: rgb(0x5C6270)
+            faint: rgb(0x8E94A3)
+            accent: rgb(0xB9243C)
+            on_accent: rgb(0xFFFFFF)
+            link: rgb(0x1F5FBF)
+            mark: rgb(0xFFE98A)
+            select: rgb(0xC3D8FA)
+            danger: rgb(0xB3261E)
+        }
+    }
+}
+
+pub fn Look.diagram(k: Look) -> bm.diagram.DiagramTheme { if k.dark { .Dark } else { .Light } }
+
+/// A faint fill of `ink` on `under`.
+pub fn wash(under: ui.Color, ink: ui.Color, amount: f32) -> ui.Color { ui.Color.over_srgb(under, ink, amount) }
+
+pub fn from_rgba(c: color.Rgba) -> ui.Color { ui.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
+
+/// The color and the symbol of a callout kind. Obsidian and GitHub kinds share one table.
+pub fn callout_look(kind: str, dark: bool) -> (ui.Color, str) {
+    let (night, day, symbol): (u32, u32, str) = match kind {
+        "tip" | "hint" => (0x4CC38A, 0x18794E, "lightbulb")
+        "success" | "check" | "done" => (0x4CC38A, 0x18794E, "checkmark.circle")
+        "important" => (0xB68CF5, 0x6E3FC4, "exclamationmark.bubble")
+        "example" => (0xB68CF5, 0x6E3FC4, "list.bullet")
+        "warning" | "attention" => (0xF0A847, 0x9A5B00, "exclamationmark.triangle")
+        "question" | "help" | "faq" => (0xE5C454, 0x7A6200, "questionmark.circle")
+        "caution" | "danger" | "error" => (0xF0706A, 0xB3261E, "exclamationmark.octagon")
+        "bug" => (0xF0706A, 0xB3261E, "ladybug")
+        "failure" | "fail" | "missing" => (0xF0706A, 0xB3261E, "xmark.circle")
+        "abstract" | "summary" | "tldr" => (0x4FC3D9, 0x0B6E80, "doc.text")
+        "quote" | "cite" => (0x9CA1AE, 0x5C6270, "quote.opening")
+        "todo" => (0x7FB2F5, 0x1F5FBF, "checklist")
+        "info" => (0x7FB2F5, 0x1F5FBF, "info.circle")
+        _ => (0x7FB2F5, 0x1F5FBF, "pencil")
+    }
+    (rgb(if dark { night } else { day }), symbol)
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }

@@ -1,49 +1,553 @@
+/// The window without a window: real input events against `ui.Scene`, with notes on a
+/// memory disk.
 namespace bm.app
 
-priv const SOURCE: str = "# Hello\n\nSome text\n"
+priv const W: f32 = 1200.0
+priv const H: f32 = 800.0
 
-priv fn sample_shell() -> Shell {
-    let note = bm.vault.VaultEntry { rel: "a.md", name: "a", is_dir: false, depth: 0 }
-    let shell = Shell.new(bm.vault.Vault { root: "/v", entries: [note], index: Map.new() })
-    shell.show("a.md", SOURCE)
-    shell
+/// Keeps the clipboard and the opened URL in files of the memory disk.
+priv layer Desk.InFile: Desk needs { std.sys.Fs } {
+    fn read_clipboard() -> Option<str> { let text: Option<str> = try std.sys.Fs.read_text("/clip"); text }
+    fn write_clipboard(text: str) -> bool { (try std.sys.write_text("/clip", text)).is_ok() }
+    fn open_url(url: str) -> bool { is_web_url(url) && (try std.sys.write_text("/url", url)).is_ok() }
 }
 
-priv fn update(mut s: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    on(mut s, msg)
-    move cmds
+priv struct Rig {
+    s: Shell
+    /// The messages of one input. `ui` cannot call an `on` function that needs a service, so
+    /// the rig collects the messages first and then applies them.
+    out: Vec<Msg> = []
+    w: ui.Scene<Msg>
+    sh: ui.FakeShell
+    quit: bool = false
 }
 
-test "the shell draws a sidebar, an editor and a preview" {
-    let s = sample_shell()
-    let w = ui.Scene.open<Msg>(256, 1200.0, 780.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let root = ui.key("root")
-    let panes = root.child("main").child("panes")
-    assert w.rect_of(root.child("sidebar")) is .Some(r) && r.w == 220.0
-    assert w.rect_of(panes.child("edit").child("source")) is .Some(r) && r.w > 300.0
-    assert w.rect_of(panes.child("preview")) is .Some(r) && r.w > 300.0
-    assert sh.runs > 0
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, text)? }
+
+/// Opens `/v/welcome.md` in a vault with three notes.
+priv fn open_rig(text: str) -> Rig needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v/deep")?
+    write("/v/welcome.md", text)?
+    write("/v/other.md", "# Other\n\nbody")?
+    write("/v/deep/inner.md", "# Inner")?
+    let r = Rig { s: start(.Some("/v")), w: ui.Scene.open<Msg>(1024, W, H), sh: ui.FakeShell {} }
+    r.frame()
+    r
 }
 
-test "the mode toggle hides one pane" {
-    let s = sample_shell()
-    let w = ui.Scene.open<Msg>(256, 1200.0, 780.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let main = ui.key("root").child("main")
-    w.input_with(mut s, .Activate { id: main.child("bar").child("preview") }, draw, update)
-    assert s.mode == .Preview
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    assert w.rect_of(main.child("panes").child("edit")) is .None
-    assert w.rect_of(main.child("panes").child("preview")) is .Some(r) && r.w > 700.0
+priv fn Rig.frame(mut r: Rig) {
+    // The second frame uses the text widths that the first one measured.
+    r.w.invalidate()
+    let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+    r.w.invalidate()
+    let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, draw)
 }
 
-test "the shell also draws through the native window type" {
-    let s = sample_shell()
-    let w = ui.Scene.open<Msg>(256, 1200.0, 780.0)
-    let sh = ui.Window.headless(.Dark)
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    assert w.rect_of(ui.key("root")) is .Some(r) && r.w == 1200.0 && r.h == 780.0
+priv fn Rig.input(mut r: Rig, ev: ui.Input) needs { std.sys.Fs } {
+    let s: view Shell = r.s
+    r.w.input_with(mut r.out, ev, { _, mut v => draw(s, mut v) }) { mut out, move msg, move cmds =>
+        out.push(move msg)
+        move cmds
+    }
+    let got = std.mem.take(mut r.out)
+    for msg in move got { r.apply(move msg) }
+    r.frame()
+}
+
+/// Applies a message and its commands, as `ui.app.Runner` does.
+priv fn Rig.apply(mut r: Rig, move msg: Msg) needs { std.sys.Fs } {
+    let cmds = ui.Cmds.new<Msg>()
+    provide { Desk.InFile } { on(mut r.s, move msg, mut cmds) }
+    r.frame()
+    while cmds.pop() is .Some(effect) {
+        if effect is .Send { msg: next } { r.apply(next.clone()) }
+        if effect is .Focus { key } { r.input(.Focus { id: key }) }
+        if effect is .Quit { r.quit = true }
+    }
+}
+
+priv fn Rig.key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { std.sys.Fs } { r.input(.Key { key, mods }) }
+priv fn Rig.cmd(mut r: Rig, ch: u32) needs { std.sys.Fs } { r.key(.Char { ch }, ui.Mods { cmd: true }) }
+
+priv fn Rig.click_at(mut r: Rig, x: f32, y: f32) needs { std.sys.Fs } {
+    r.input(.Move { x, y })
+    r.input(.Down { x, y })
+    r.input(.Up { x, y })
+}
+
+/// Clicks the middle of a node. Returns false when the node is not on the screen.
+priv fn Rig.click(mut r: Rig, id: ui.Id) -> bool needs { std.sys.Fs } {
+    let .Some(at) = r.w.rect_of(id) else { return false }
+    r.click_at(at.x + at.w / 2.0, at.y + at.h / 2.0)
+    true
+}
+
+priv fn Rig.type_text(mut r: Rig, text: str) needs { std.sys.Fs } {
+    for c in text.chars() {
+        if c == ' ' {
+            r.key(.Space)
+        } else {
+            let one = ""
+            one.push_char(c)
+            r.input(.Commit { text: one })
+        }
+    }
+}
+
+priv fn Rig.shows(r: Rig, id: ui.Id) -> bool { r.w.rect_of(id) is .Some(_) }
+priv fn Rig.text(r: Rig) -> str { r.s.note.editor.text().to_owned() }
+priv fn Rig.focus_editor(mut r: Rig) needs { std.sys.Fs } {
+    let _ = r.click(editor_id())
+    r.cmd('a')
+    r.key(.Right)
+}
+
+priv fn bar() -> ui.Id { ui.key("root").child("body").child("toolbar") }
+priv fn lower() -> ui.Id { ui.key("root").child("body").child("lower") }
+priv fn panes() -> ui.Id { lower().child("main").child("panes") }
+priv fn block(s: Shell, ix: u64) -> ui.Id { preview_id(s).child("doc").index(ix) }
+
+test "the window edits the document with typing, Enter, Tab, Backspace, undo and redo" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("start")?
+        r.focus_editor()
+        assert r.s.note.editor.focused
+        r.type_text(" now")
+        r.key(.Enter)
+        r.key(.Tab)
+        r.type_text("ab")
+        assert r.text() == "start now\n  ab"
+        assert r.s.note.dirty && r.shows(bar().child("title").child("dirty"))
+        r.key(.Backspace)
+        assert r.text() == "start now\n  a"
+        r.cmd('z')
+        assert r.text() == "start now\n  ab"
+        r.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+        assert r.text() == "start now\n  a"
+        for _ in 0..6 { r.cmd('z') }
+        assert r.text() == "start" && !r.s.note.dirty
+        assert r.s.doc.blocks.len() == 1
+    }
+}
+
+test "a click sets the caret, Shift selects, and the clipboard works" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("alpha beta\ngamma")?
+        let .Some(e) = r.w.rect_of(editor_id()) else { assert false; return }
+        // `OutlineText` gives each character 7 points.
+        r.click_at(e.x + GUTTER_W + 6.0 * 7.0 + 1.0, e.y + TEXT_TOP + 5.0)
+        assert r.s.note.editor.sel.caret == 6
+        r.key(.End, ui.Mods { shift: true })
+        assert r.s.note.editor.selected() == "beta"
+        r.cmd('c')
+        assert r.text() == "alpha beta\ngamma"
+        r.key(.Down)
+        r.key(.End)
+        r.cmd('v')
+        assert r.text() == "alpha beta\ngammabeta"
+        r.cmd('a')
+        r.cmd('x')
+        assert r.text() == ""
+        r.cmd('v')
+        assert r.text() == "alpha beta\ngammabeta"
+    }
+}
+
+test "the mode, theme and sidebar controls change the window" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        assert r.shows(editor_id()) && r.shows(panes().child("preview"))
+        assert r.click(bar().child("modes").child("preview"))
+        assert r.s.mode == .Preview && !r.shows(editor_id())
+        r.cmd('1')
+        assert r.s.mode == .Edit && !r.shows(panes().child("preview"))
+        r.cmd('2')
+        assert r.s.mode == .Split
+        r.cmd('3')
+        assert r.s.mode == .Preview
+        r.cmd('e')
+        assert r.s.mode == .Edit
+        assert r.click(bar().child("theme")) && !r.s.dark
+        assert r.click(bar().child("theme")) && r.s.dark
+        let before = r.w.rect_of(editor_id())
+        r.cmd('b')
+        assert !r.s.sidebar && !r.shows(lower().child("sidebar"))
+        assert before is .Some(a) && r.w.rect_of(editor_id()) is .Some(b) && b.w > a.w
+        assert r.click(bar().child("sidebar")) && r.s.sidebar
+    }
+}
+
+test "shortcuts also work while the editor has the focus" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        r.focus_editor()
+        r.cmd('b')
+        assert !r.s.sidebar && r.text() == "text"
+        r.type_text("!")
+        r.cmd('s')
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "text!"
+    }
+}
+
+test "the quick switcher filters, selects, opens and closes" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        r.focus_editor()
+        r.cmd('o')
+        assert r.shows(switcher_field_id())
+        assert r.s.switcher is .Some(w) && w.hits.len() == 3 && w.at == 0
+        r.key(.Down)
+        assert r.s.switcher is .Some(w) && w.at == 1
+        r.key(.Up)
+        r.key(.Up)
+        assert r.s.switcher is .Some(w) && w.at == 2
+        r.type_text("inn")
+        assert r.s.switcher is .Some(w) && w.query == "inn" && w.hits.len() == 1 && w.at == 0
+        r.key(.Enter)
+        assert r.s.switcher is .None && r.s.note.rel == "deep/inner.md"
+        assert r.text() == "# Inner"
+        r.cmd('o')
+        r.key(.Escape)
+        assert r.s.switcher is .None && !r.shows(switcher_field_id())
+        r.type_text("x")
+        assert r.text() == "x# Inner"
+    }
+}
+
+test "the sidebar opens notes and unsaved text survives the change" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        r.focus_editor()
+        r.type_text("!")
+        let tree = lower().child("sidebar").child("tree")
+        // The entries are deep, deep/inner.md, other.md, welcome.md.
+        assert r.click(tree.index(2))
+        assert r.s.note.rel == "other.md" && !r.s.note.dirty
+        assert r.s.unsaved() == 1 && r.s.is_unsaved("welcome.md")
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "text"
+        assert r.click(tree.index(3))
+        assert r.text() == "text!" && r.s.note.dirty
+        assert r.click(tree.index(0))
+        assert !r.shows(tree.index(1))
+    }
+}
+
+test "+ New creates a note and refuses a path outside the vault" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        assert r.click(lower().child("sidebar").child("new").child("start"))
+        assert r.shows(new_field_id())
+        r.type_text("ideas/First")
+        r.key(.Enter)
+        assert r.s.note.rel == "ideas/First.md" && r.s.naming is .None
+        assert std.sys.Fs.read_text("/v/ideas/First.md")? == "# First\n\n"
+        assert r.s.vault.entries.any({ e => e.rel == "ideas/First.md" })
+        r.type_text("go")
+        assert r.text() == "# First\n\ngo"
+        assert new_note_path("../out") is .None && new_note_path("/etc/x") is .None
+        assert new_note_path("a//b") is .None && new_note_path(".hidden") is .None && new_note_path("  ") is .None
+        assert new_note_path(" Plan.md ") == .Some("Plan.md")
+        send(mut r, .NameNew("other"))
+        send(mut r, .CreateNew)
+        assert std.sys.Fs.read_text("/v/other.md")? == "# Other\n\nbody"
+        assert r.s.status.contains("exists")
+    }
+}
+
+priv fn send(mut r: Rig, move msg: Msg) needs { std.sys.Fs } {
+    r.apply(move msg)
+}
+
+test "a save of the app does not look like an external change" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        send(mut r, .Poll)
+        r.focus_editor()
+        r.type_text(" more")
+        assert r.click(bar().child("save"))
+        assert !r.s.note.dirty && std.sys.Fs.read_text("/v/welcome.md")? == "text more"
+        r.type_text("!")
+        send(mut r, .Poll)
+        assert r.s.note.disk is .Same && r.s.note.dirty
+        assert !r.shows(lower().child("main").child("banner"))
+    }
+}
+
+test "an external change reloads a clean note and shows the banner for a dirty note" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        send(mut r, .Poll)
+        write("/v/welcome.md", "from outside")?
+        send(mut r, .Poll)
+        assert r.text() == "from outside" && !r.s.note.dirty
+
+        r.focus_editor()
+        r.type_text("!")
+        write("/v/welcome.md", "second change")?
+        send(mut r, .Poll)
+        let banner = lower().child("main").child("banner")
+        assert r.shows(banner) && r.text() == "from outside!"
+        r.cmd('s')
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "second change"
+        assert r.click(banner.child("dismiss"))
+        assert !r.shows(banner) && r.s.note.dirty && r.text() == "from outside!"
+        r.cmd('s')
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "from outside!" && !r.s.note.dirty
+
+        r.type_text("?")
+        write("/v/welcome.md", "third change")?
+        send(mut r, .Poll)
+        assert r.click(banner.child("reload"))
+        assert r.text() == "third change" && !r.s.note.dirty && !r.shows(banner)
+    }
+}
+
+test "a save finds a change that the poll did not see yet" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        r.focus_editor()
+        r.type_text("!")
+        write("/v/welcome.md", "newer")?
+        r.cmd('s')
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "newer"
+        assert r.shows(lower().child("main").child("banner"))
+    }
+}
+
+test "a removed file keeps its text in the editor" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        send(mut r, .Poll)
+        std.sys.Fs.remove("/v/welcome.md")?
+        send(mut r, .Poll)
+        assert r.text() == "text" && r.s.note.dirty
+        r.cmd('s')
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "text" && !r.s.note.dirty
+    }
+}
+
+test "the window asks before it closes with unsaved notes" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        r.focus_editor()
+        r.type_text("!")
+        send(mut r, .RequestClose)
+        let card = ui.key("root").child("closing").child("card")
+        assert r.s.closing && r.shows(card) && !r.quit
+        assert r.click(card.child("actions").child("cancel")) && !r.s.closing
+        send(mut r, .RequestClose)
+        assert r.click(card.child("actions").child("save"))
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "text!" && r.quit
+    }
+}
+
+test "the program opens a folder, one note, or the welcome text" {
+    provide { std.sys.MemFs } {
+        let _ = open_rig("text")?
+        assert start(.Some("/v/other.md")).note.rel == "other.md"
+        let none = start(.Some("/missing"))
+        assert !none.has_vault() && none.status.contains("/missing")
+        assert start(.None).note.editor.text() == WELCOME
+    }
+}
+
+priv fn at(start: u64) -> bm.doc.Span { bm.doc.Span { start, end: start + 1 } }
+priv fn inline(move kind: bm.doc.InlineKind) -> bm.doc.Inline { bm.doc.Inline { span: at(0), kind } }
+priv fn word(text: str) -> Vec<bm.doc.Inline> { [inline(.Text(text.clone()))] }
+priv fn target(name: str) -> bm.doc.LinkTarget { bm.doc.LinkTarget { target: name.clone() } }
+priv fn make_block(start: u64, move kind: bm.doc.BlockKind) -> bm.doc.Block { bm.doc.Block { span: at(start), kind: move kind } }
+priv fn cell(text: str) -> bm.doc.TableCell { bm.doc.TableCell { span: at(0), inlines: word(text) } }
+
+priv const TASKS: str = "- [ ] one\n- [x] two\n"
+
+/// One block of each kind. The positions of the blocks are the constants below.
+priv fn every_block() -> bm.doc.Doc {
+    let rich: Vec<bm.doc.Inline> = [
+        inline(.Text("plain "))
+        inline(.Em(word("em")))
+        inline(.Strong(word("strong")))
+        inline(.Del(word("gone")))
+        inline(.Highlight(word("mark")))
+        inline(.Code("code"))
+        inline(.Tag("tag"))
+        inline(.InlineMath("x^2"))
+        inline(.Break { hard: false })
+        inline(.Break { hard: true })
+        inline(.WikiLink(target("other")))
+        inline(.Embed(target("nowhere")))
+        inline(.Link { url: "https://example.com", title: .None, children: word("web") })
+        inline(.Image { url: "a.png", alt: "alt", title: .None })
+    ]
+    let callout = bm.doc.Callout { kind: "tip", title: word("Fold"), foldable: true, default_open: false, body: [make_block(0, .Paragraph(word("inside")))] }
+    let items: Vec<bm.doc.ListItem> = [
+        bm.doc.ListItem { span: at(0), task: .Some(bm.doc.TaskItem { checked: false, offset: 3 }), blocks: [make_block(6, .Paragraph(word("one")))] }
+        bm.doc.ListItem { span: at(10), task: .Some(bm.doc.TaskItem { checked: true, offset: 13 }), blocks: [make_block(16, .Paragraph(word("two")))] }
+    ]
+    let table = bm.doc.Table { alignments: [.Left, .Center, .Right], headers: [cell("A long header"), cell("Another long header"), cell("Third header")], rows: [[cell("1"), cell("2"), cell("3")]] }
+    let blocks: Vec<bm.doc.Block> = [
+        make_block(0, .Paragraph(move rich))
+        make_block(1, .Callout(move callout))
+        make_block(2, .List(bm.doc.List { ordered: false, start: 1, tight: true, items: move items }))
+        make_block(3, .Table(move table))
+        make_block(4, .CodeBlock { lang: "rust", code: "fn main() {}\n" })
+        make_block(5, .MermaidBlock("flowchart LR\n A[One] --> B{Two}\n"))
+        make_block(6, .MermaidBlock("flowchart LR\n A[One --> B\n"))
+        make_block(7, .MathBlock("\\frac{a}{b}"))
+        make_block(8, .MathBlock("\\frac{1}{"))
+        make_block(9, .EmbedBlock(target("other")))
+        make_block(10, .EmbedBlock(target("welcome")))
+        make_block(11, .EmbedBlock(target("missing")))
+        make_block(12, .Quote([make_block(0, .Paragraph(word("quoted")))]))
+        make_block(13, .List(bm.doc.List { ordered: true, start: 9, tight: false, items: [bm.doc.ListItem { span: at(0), task: .None, blocks: [make_block(0, .Paragraph(word("nine")))] }] }))
+        make_block(14, .Rule)
+    ]
+    for level in 1..=6 { blocks.push(make_block(20 + level, .Heading { level, slug: "h$level", inlines: word("Heading") })) }
+    let fm = bm.doc.Frontmatter {
+        span: at(0)
+        raw: "k: v"
+        properties: [
+            bm.doc.Property { key: "title", value: .Text("T") }
+            bm.doc.Property { key: "n", value: .Number("1.50") }
+            bm.doc.Property { key: "done", value: .Bool(true) }
+            bm.doc.Property { key: "tags", value: .List(["a", "b"]) }
+            bm.doc.Property { key: "none", value: .Empty }
+        ]
+    }
+    bm.doc.Doc { frontmatter: .Some(fm), blocks }
+}
+
+/// Shows the synthetic document in a window that is tall enough for all of it.
+priv fn show_every_block() -> Rig needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = open_rig(TASKS)?
+    r.w = ui.Scene.open<Msg>(4096, W, 6000.0)
+    r.s.show_doc(every_block())
+    r.frame()
+    r
+}
+
+test "the preview draws every block and inline variant" {
+    provide { std.sys.MemFs } {
+        let r = show_every_block()?
+        let doc = preview_id(r.s).child("doc")
+        for i in 0..r.s.doc.blocks.len() {
+            assert r.w.rect_of(doc.index(i)) is .Some(b) && b.h > 0.0
+        }
+        let card = doc.child("properties")
+        for i in 0..5 { assert r.shows(card.index(i).child("value")) }
+        let line = doc.index(0).child("text")
+        assert r.shows(line.index(0).child("p7")) && r.shows(line.index(1).child("p0"))
+        // The three columns share the width of the pane and keep their order.
+        let head = doc.index(3).child("table").index(0)
+        assert r.w.rect_of(head.index(0)) is .Some(a) && r.w.rect_of(head.index(2)) is .Some(c) && c.x > a.x + a.w
+        assert r.shows(doc.index(4).child("code").child("text"))
+        assert r.shows(doc.index(5).child("diagram").child("scene").child("strokes0")) && r.sh.strokes > 0
+        assert r.shows(doc.index(6).child("failure").child("detail"))
+        assert r.shows(doc.index(7).child("math")) && r.shows(doc.index(8).child("failure"))
+        assert r.shows(doc.index(9).child("embed").child("body").index(0))
+        assert r.shows(doc.index(10).child("file")) && r.shows(doc.index(11).child("file"))
+        // A higher heading level is smaller.
+        assert r.w.rect_of(doc.index(15).child("heading")) is .Some(h1) && r.w.rect_of(doc.index(20).child("heading")) is .Some(h6) && h1.h > h6.h
+    }
+}
+
+test "the preview also draws in the light theme and through the native window type" {
+    provide { std.sys.MemFs } {
+        let r = show_every_block()?
+        send(mut r, .ToggleTheme)
+        let sh = ui.Window.headless(.Light)
+        r.w.invalidate()
+        let _ = r.w.step_with(r.s, mut sh, ui.OutlineText {}, draw)
+        assert r.shows(block(r.s, 20))
+    }
+}
+
+test "a click on a checkbox changes the document text" {
+    provide { std.sys.MemFs } {
+        let r = show_every_block()?
+        assert r.click(block(r.s, 2).child("list").index(0).child("mark").child("check"))
+        assert r.text() == "- [x] one\n- [x] two\n" && r.s.note.dirty
+        r.s.show_doc(every_block())
+        r.frame()
+        assert r.click(block(r.s, 2).child("list").index(1).child("mark").child("check"))
+        assert r.text() == "- [x] one\n- [ ] two\n"
+        r.focus_editor()
+        r.cmd('z')
+        r.cmd('z')
+        assert r.text() == TASKS && !r.s.note.dirty
+    }
+}
+
+test "a callout follows its default and folds with a click" {
+    provide { std.sys.MemFs } {
+        let r = show_every_block()?
+        let card = block(r.s, 1).child("callout").child("card")
+        assert !r.shows(card.child("body"))
+        assert r.click(card.child("head")) && r.shows(card.child("body"))
+        assert r.click(card.child("head")) && !r.shows(card.child("body"))
+        let top = preview_id(r.s).child("doc").child("properties")
+        assert r.click(top.child("head")) && !r.shows(top.index(0))
+    }
+}
+
+test "a fold stays with its callout when text above it changes" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("ab\n\n> [!tip]- x\n")?
+        send(mut r, .ToggleFold { rel: "welcome.md", at: 4, open: true })
+        r.focus_editor()
+        r.key(.Up, ui.Mods { cmd: true })
+        r.type_text("zz")
+        assert r.s.is_open("welcome.md", 6, false) && !r.s.is_open("welcome.md", 4, false)
+    }
+}
+
+test "links open notes and web pages" {
+    provide { std.sys.MemFs } {
+        let r = show_every_block()?
+        let line = block(r.s, 0).child("text").index(1)
+        assert r.click(line.child("p2"))
+        assert std.sys.Fs.read_text("/url")? == "https://example.com"
+        send(mut r, .OpenUrl("file:///etc/passwd"))
+        assert std.sys.Fs.read_text("/url")? == "https://example.com"
+        assert r.click(line.child("p1")) && r.s.status.contains("nowhere")
+        assert r.click(line.child("p0")) && r.s.note.rel == "other.md"
+        assert r.text() == "# Other\n\nbody"
+    }
+}
+
+test "embeds stop at a cycle" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        let inner = bm.doc.Doc { blocks: [make_block(0, .EmbedBlock(target("deep/inner")))] }
+        let outer = bm.doc.Doc { blocks: [make_block(0, .EmbedBlock(target("other")))] }
+        r.s.show_doc(bm.doc.Doc { blocks: [make_block(0, .EmbedBlock(target("other"))), make_block(1, .EmbedBlock(target("deep/inner")))] })
+        r.s.ready.embeds.insert("other.md", .Some(move inner))
+        r.s.ready.embeds.insert("deep/inner.md", .Some(move outer))
+        r.s.ready.links.insert(link_key("other.md", "deep/inner"), .Some("deep/inner.md"))
+        r.s.ready.links.insert(link_key("deep/inner.md", "other"), .Some("other.md"))
+        r.frame()
+        let first = block(r.s, 0).child("embed").child("body").index(0)
+        assert r.shows(first.child("embed").child("body").index(0).child("file"))
+    }
+}
+
+test "a heading link scrolls the editor and the preview" {
+    provide { std.sys.MemFs } {
+        let text = "# Top\n"
+        for i in 0..80 { text.push("\nline $i\n") }
+        text.push("\n## Deep part\n")
+        for i in 0..80 { text.push("\nline $i\n") }
+        let r = open_rig(text)?
+        send(mut r, .Follow { from: "welcome.md", target: "", heading: .Some("deep part") })
+        assert r.s.note.editor.scroll > 1000.0
+        let .Some(ix) = r.s.jump else { assert false; return }
+        assert scroll_to_block(mut r.w, r.s, ix)
+        r.frame()
+        assert r.w.rect_of(preview_id(r.s)) is .Some(area) && r.w.rect_of(block(r.s, ix)) is .Some(b) && b.y > area.y && b.y < area.y + 40.0
+    }
+}
+
+test "text counts and link checks" {
+    let (words, chars) = count_text("one  two\nthrée")
+    assert words == 3 && chars == 13
+    assert is_web_url("HTTPS://x.y") && !is_web_url("javascript:alert(1)") && !is_web_url("/etc/passwd")
 }

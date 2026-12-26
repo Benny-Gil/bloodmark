@@ -1,0 +1,319 @@
+/// Wrapped rich text. `ui` has no leaf with mixed styles, so this file measures words, breaks
+/// lines, and draws each line as a row of text leaves and link buttons.
+namespace bm.app
+
+@derive(Copy, Eq)
+pub enum Tone { Plain, Code, Tag, Link, Missing, Math, Break }
+
+@derive(Copy, Eq)
+pub struct Ink {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+    pub mark: bool = false
+    pub tone: Tone = .Plain
+}
+
+/// A run of text with one style. `act` makes it clickable.
+pub struct Bit {
+    pub text: str
+    pub ink: Ink
+    pub act: Option<Msg> = .None
+}
+
+pub struct Piece {
+    pub bit: u64
+    pub text: str
+    /// Includes the padding of a badge.
+    pub w: f32
+}
+
+pub struct FlowLine {
+    pub pieces: Vec<Piece> = []
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct TextSpec {
+    pub size: f32 = 15.0
+    pub face: u8 = ui.FACE_REGULAR
+    pub color: ui.Color
+    pub align: bm.doc.Alignment = .Left
+    /// Line height as a factor of `size`.
+    pub lead: f32 = 1.55
+}
+
+/// The note that owns the blocks on the screen.
+pub struct Place {
+    pub look: Look
+    /// The color behind the text.
+    pub bg: ui.Color
+    pub rel: str
+    /// True for the open note. Checkboxes in an embedded note do not change it.
+    pub live: bool
+    /// The notes from the open note to this one. It stops a recursive embed.
+    pub trail: Vec<str>
+}
+
+pub fn Place.on(p: Place, bg: ui.Color) -> Place { Place { look: p.look, bg, rel: p.rel.clone(), live: p.live, trail: p.trail.clone() } }
+
+/// Flattens nested inline styles into bits.
+pub fn collect_bits(s: Shell, p: Place, inlines: Vec<bm.doc.Inline>, ink: Ink, act: Option<Msg>, mut out: Vec<Bit>) {
+    for x in inlines {
+        match x.kind {
+            .Text(text) => out.push(Bit { text: text.clone(), ink, act: act.clone() })
+            .Em(kids) => collect_bits(s, p, kids, Ink { italic: true, ..ink }, act, mut out)
+            .Strong(kids) => collect_bits(s, p, kids, Ink { bold: true, ..ink }, act, mut out)
+            .Del(kids) => collect_bits(s, p, kids, Ink { strike: true, ..ink }, act, mut out)
+            .Highlight(kids) => collect_bits(s, p, kids, Ink { mark: true, ..ink }, act, mut out)
+            .Code(text) => out.push(Bit { text: text.clone(), ink: Ink { tone: .Code, ..ink }, act: act.clone() })
+            .Tag(name) => out.push(Bit { text: "#$name", ink: Ink { tone: .Tag, ..ink } })
+            .InlineMath(tex) => out.push(Bit { text: tex.clone(), ink: Ink { tone: .Math, ..ink } })
+            .Link { url, children, .. } => {
+                let go: Option<Msg> = .Some(.OpenUrl(url.clone()))
+                let shown = Ink { tone: .Link, ..ink }
+                if children.is_empty() { out.push(Bit { text: url.clone(), ink: shown, act: go }) } else { collect_bits(s, p, children, shown, go, mut out) }
+            }
+            .WikiLink(link) | .Embed(link) => {
+                let known = link.target.is_empty() || s.ready.link(p.rel, link.target) is .Some(_)
+                let go = Msg.Follow { from: p.rel.clone(), target: link.target.clone(), heading: link.heading.clone() }
+                out.push(Bit { text: link_label(link), ink: Ink { tone: if known { .Link } else { .Missing }, ..ink }, act: .Some(go) })
+            }
+            .Image { url, alt, .. } => out.push(Bit { text: if alt.is_empty() { url.clone() } else { alt.clone() }, ink: Ink { tone: .Code, ..ink } })
+            .Break { hard } => if hard { out.push(Bit { text: "", ink: Ink { tone: .Break } }) } else { out.push(Bit { text: " ", ink, act: act.clone() }) }
+        }
+    }
+}
+
+pub fn link_label(link: bm.doc.LinkTarget) -> str {
+    if link.alias is .Some(alias) { return alias.clone() }
+    match link.heading {
+        .Some(h) => if link.target.is_empty() { h.clone() } else { "${link.target} › $h" }
+        .None => link.target.clone()
+    }
+}
+
+/// The text without styles, for titles and comparisons.
+pub fn plain_text(inlines: Vec<bm.doc.Inline>) -> str {
+    let out = ""
+    for x in inlines {
+        match x.kind {
+            .Text(t) | .Code(t) | .InlineMath(t) => out.push(t)
+            .Tag(t) => out.push("#$t")
+            .Em(kids) | .Strong(kids) | .Del(kids) | .Highlight(kids) => out.push(plain_text(kids))
+            .Link { children, .. } => out.push(plain_text(children))
+            .WikiLink(link) | .Embed(link) => out.push(link_label(link))
+            .Image { alt, .. } => out.push(alt)
+            .Break { .. } => out.push(" ")
+        }
+    }
+    out
+}
+
+pub fn ink_font(ink: Ink, spec: TextSpec) -> ui.Font {
+    if ink.tone is .Code { return ui.Font.sized(spec.size * 0.88, ui.FACE_MONO) }
+    if ink.tone is .Tag { return ui.Font.sized(spec.size * 0.86, ui.FACE_MEDIUM) }
+    let heavy = ink.bold || spec.face == ui.FACE_SEMIBOLD || spec.face == ui.FACE_BOLD
+    let face: u8 = if ink.italic { if heavy { FACE_BOLD_ITALIC } else { FACE_ITALIC } } else if ink.bold && spec.face == ui.FACE_REGULAR { ui.FACE_SEMIBOLD } else { spec.face }
+    ui.Font.sized(spec.size, face)
+}
+
+priv fn badge_pad(tone: Tone) -> f32 { match tone { .Code => 5.0, .Tag => 8.0, .Plain | .Link | .Missing | .Math | .Break => 0.0 } }
+
+@derive(Copy)
+priv struct Word {
+    bit: u64
+    from: u64
+    to: u64
+    w: f32
+    /// A line can break after this word.
+    ends: bool
+}
+
+/// Breaks the bits into lines of at most `width` points.
+pub fn flow(s: Shell, mut v: ui.View<Msg>, bits: Vec<Bit>, spec: TextSpec, width: f32) -> Vec<FlowLine> {
+    let words: Vec<Word> = []
+    for i in 0..bits.len() {
+        let b: view Bit = bits[i]
+        let font = ink_font(b.ink, spec)
+        match b.ink.tone {
+            .Break => words.push(Word { bit: i, from: 0, to: 0, w: 0.0, ends: true })
+            .Math => words.push(Word { bit: i, from: 0, to: b.text.len(), w: math_size(s, b.text, false).w, ends: false })
+            .Tag => words.push(Word { bit: i, from: 0, to: b.text.len(), w: v.measure_text(b.text, font), ends: false })
+            .Plain | .Code | .Link | .Missing => {
+                let from: u64 = 0
+                while from < b.text.len() {
+                    let to = b.text.find_from(" ", from) ?? b.text.len()
+                    while to < b.text.len() && b.text.byte(to) == ' ' { to += 1 }
+                    let word: view str = b.text[from..to]
+                    words.push(Word { bit: i, from, to, w: v.measure_text(word, font), ends: b.text.byte(to - 1) == ' ' })
+                    from = to
+                }
+            }
+        }
+    }
+    let lines: Vec<FlowLine> = []
+    let line = FlowLine {}
+    let base = spec.size * spec.lead
+    let space = v.measure_text(" ", ui.Font.sized(spec.size, spec.face))
+    let i: u64 = 0
+    while i < words.len() {
+        if bits[words[i].bit].ink.tone is .Break {
+            lines.push(std.mem.replace(mut line, FlowLine {}))
+            i += 1
+            continue
+        }
+        // Words with no space between them stay together, for example a bold word and a comma.
+        let end = i + 1
+        let chunk = words[i].w + 2.0 * badge_pad(bits[words[i].bit].ink.tone)
+        while end < words.len() && !words[end - 1].ends && !(bits[words[end].bit].ink.tone is .Break) {
+            chunk += words[end].w + (if words[end].bit != words[end - 1].bit { 2.0 * badge_pad(bits[words[end].bit].ink.tone) } else { 0.0 })
+            end += 1
+        }
+        let need = if words[end - 1].ends { chunk - space } else { chunk }
+        if line.w + need > width && !line.pieces.is_empty() { lines.push(std.mem.replace(mut line, FlowLine {})) }
+        for k in i..end {
+            let w = words[k]
+            let b: view Bit = bits[w.bit]
+            if need <= width || b.ink.tone is .Math | .Tag {
+                put(mut line, w.bit, b.text[w.from..w.to].clone(), w.w, badge_pad(b.ink.tone))
+                continue
+            }
+            // One word is wider than the line, such as a URL or CJK text. Break it anywhere.
+            let font = ink_font(b.ink, spec)
+            let at = w.from
+            while at < w.to {
+                let next = next_cluster(b.text, at)
+                let part: view str = b.text[at..next]
+                let part_w = v.measure_text(part, font)
+                if line.w + part_w + badge_pad(b.ink.tone) > width && !line.pieces.is_empty() { lines.push(std.mem.replace(mut line, FlowLine {})) }
+                put(mut line, w.bit, part.to_owned(), part_w, badge_pad(b.ink.tone))
+                at = next
+            }
+        }
+        i = end
+    }
+    if !line.pieces.is_empty() || lines.is_empty() { lines.push(move line) }
+    for line in mut lines {
+        let tall = base
+        for n in 0..line.pieces.len() {
+            let b: view Bit = bits[line.pieces[n].bit]
+            if !(b.ink.tone is .Math) { continue }
+            let need = math_size(s, b.text, false).h + 4.0
+            if need > tall { tall = need }
+        }
+        line.h = tall
+    }
+    lines
+}
+
+/// Appends text to the line. Text of the same bit joins one piece.
+priv fn put(mut line: FlowLine, bit: u64, text: str, w: f32, pad: f32) {
+    let n = line.pieces.len()
+    if n > 0 && line.pieces[n - 1].bit == bit {
+        line.pieces[n - 1].text.push(text)
+        line.pieces[n - 1].w += w
+        line.w += w
+        return
+    }
+    line.pieces.push(Piece { bit, text: text.clone(), w: w + 2.0 * pad })
+    line.w += w + 2.0 * pad
+}
+
+/// The width of the text on one line.
+pub fn natural_width(s: Shell, mut v: ui.View<Msg>, bits: Vec<Bit>, spec: TextSpec) -> f32 {
+    let most: f32 = 0.0
+    for line in flow(s, mut v, bits, spec, 100_000.0) {
+        if line.w > most { most = line.w }
+    }
+    most
+}
+
+/// Draws inline content as a column with the key `key`.
+pub fn draw_inlines(s: Shell, mut v: ui.View<Msg>, p: Place, key: str, inlines: Vec<bm.doc.Inline>, spec: TextSpec, width: f32) {
+    let bits: Vec<Bit> = []
+    collect_bits(s, p, inlines, Ink {}, .None, mut bits)
+    draw_bits(s, mut v, p, key, bits, spec, width)
+}
+
+pub fn draw_bits(s: Shell, mut v: ui.View<Msg>, p: Place, key: str, bits: Vec<Bit>, spec: TextSpec, width: f32) {
+    let lines = flow(s, mut v, bits, spec, width)
+    v.col(key, ui.Box { w: .Fixed(width) }) { mut v =>
+        for i in 0..lines.len() { draw_line(s, mut v, p, i, lines[i], bits, spec, width) }
+    }
+}
+
+priv fn draw_line(s: Shell, mut v: ui.View<Msg>, p: Place, ix: u64, line: FlowLine, bits: Vec<Bit>, spec: TextSpec, width: f32) {
+    let room = if width > line.w { width - line.w } else { 0.0 }
+    let left = match spec.align { .Center => room / 2.0, .Right => room, .Left | .None => 0.0 }
+    v.row_ix(ix, ui.Box { w: .Fixed(width), h: .Fixed(line.h), align: .Center, pad: ui.Insets { left } }) { mut v =>
+        let k = p.look
+        // `ui` has no strikethrough and no underline, so draw them below the glyphs.
+        let x = left
+        for piece in line.pieces {
+            let ink = bits[piece.bit].ink
+            let color = ink_color(ink, k, spec.color)
+            let trimmed = piece.text.trim_end()
+            let w = if trimmed.len() == piece.text.len() { piece.w } else { v.measure_text(trimmed, ink_font(ink, spec)) + 2.0 * badge_pad(ink.tone) }
+            // A text leaf does not draw its background, so the row draws each badge.
+            let fill: Option<ui.Color> = if ink.mark { .Some(k.mark) } else {
+                match ink.tone {
+                    .Code => .Some(wash(p.bg, k.text, 0.10))
+                    .Tag => .Some(wash(p.bg, k.accent, 0.16))
+                    .Plain | .Link | .Missing | .Math | .Break => .None
+                }
+            }
+            if fill is .Some(c) {
+                let h = spec.size * 1.4
+                // The highlight of adjacent pieces must have no gap at a space.
+                let radius: f32 = match ink.tone { .Tag => h / 2.0, .Code => 4.0, _ => 2.0 }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: (line.h - h) / 2.0, w, h }, fill: c, radius })
+            }
+            if ink.strike { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: line.h * 0.53, w, h: 1.2 }, fill: color }) }
+            if ink.tone is .Link | .Missing {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: line.h * 0.5 + spec.size * 0.52, w, h: 1.0 }, fill: color.with_alpha(0.45) })
+            }
+            x += piece.w
+        }
+        for n in 0..line.pieces.len() {
+            let piece: view Piece = line.pieces[n]
+            let b: view Bit = bits[piece.bit]
+            let key = "p$n"
+            if b.ink.tone is .Math {
+                draw_math(s, mut v, p, key, b.text, false, piece.w, line.h)
+                continue
+            }
+            let style = v.style(piece_style(b.ink, p, spec))
+            let h: ui.Sizing = .Fixed(if badge_pad(b.ink.tone) > 0.0 { spec.size * 1.4 } else { line.h })
+            if b.act is .Some(msg) {
+                v.button_box(key, piece.text, .Fixed(piece.w), h, style, msg.clone())
+            } else {
+                v.text_box(key, piece.text, .Fixed(piece.w), h, style)
+            }
+        }
+    }
+}
+
+priv fn ink_color(ink: Ink, k: Look, base: ui.Color) -> ui.Color {
+    match ink.tone {
+        .Link => k.link
+        .Missing => k.muted
+        .Tag => k.accent
+        .Plain | .Code | .Math | .Break => base
+    }
+}
+
+priv fn piece_style(ink: Ink, p: Place, spec: TextSpec) -> ui.Style {
+    let k = p.look
+    let pad = badge_pad(ink.tone)
+    ui.Style {
+        color: .Some(ink_color(ink, k, spec.color))
+        font: ink_font(ink, spec)
+        // A button without a fill gets a default one.
+        bg: if ink.mark { .Some(k.mark) } else { .Some(p.bg) }
+        radius: 2.0
+        pad: ui.Insets.xy(pad, 0.0)
+        hover_bg: if ink.tone is .Link | .Missing { .Some(wash(p.bg, k.link, 0.14)) } else { .None }
+    }
+}

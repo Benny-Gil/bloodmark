@@ -1,6 +1,7 @@
 Package {
     name: "bm.app"
     entry: "bm.app.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "bm.diagram", caps: [] }
         Dep { name: "bm.doc", caps: [] }

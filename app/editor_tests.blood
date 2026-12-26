@@ -1,0 +1,161 @@
+/// The editor model without a window.
+namespace bm.app
+
+priv const GRID: Grid = Grid { cols: 20, height: 200.0, advance: 8.0 }
+priv const PLAIN: ui.Mods = ui.Mods {}
+
+priv fn press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    let _ = e.handle(.Key { key, mods }, GRID)
+}
+
+priv fn type_text(mut e: Editor, text: str) {
+    for c in text.chars() {
+        let one = ""
+        one.push_char(c)
+        if one == " " { press(mut e, .Space) } else { let _ = e.handle(.Text(one), GRID) }
+    }
+}
+
+test "typing, Enter, Tab and Backspace change the document" {
+    let e = Editor.new("")
+    type_text(mut e, "one two")
+    press(mut e, .Enter)
+    press(mut e, .Tab)
+    type_text(mut e, "x")
+    assert e.text() == "one two\n  x"
+    assert e.line_count() == 2
+    press(mut e, .Backspace)
+    assert e.text() == "one two\n  "
+    press(mut e, .Left)
+    press(mut e, .Delete)
+    assert e.text() == "one two\n "
+}
+
+test "undo and redo work in word steps" {
+    let e = Editor.new("")
+    type_text(mut e, "one two")
+    press(mut e, .Enter)
+    press(mut e, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert e.text() == "one two"
+    press(mut e, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert e.text() == "one"
+    press(mut e, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert e.text() == "" && e.undo_steps.is_empty()
+    press(mut e, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+    press(mut e, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+    assert e.text() == "one two" && e.sel.caret == 7
+    type_text(mut e, "!")
+    assert e.redo_steps.is_empty()
+}
+
+test "arrows, Home, End and Shift move and select" {
+    let e = Editor.new("abc\nde\nfghi")
+    e.select(2, 2)
+    press(mut e, .Down)
+    assert e.sel.caret == 6
+    press(mut e, .End)
+    press(mut e, .Down)
+    assert e.sel.caret == 9
+    press(mut e, .End)
+    assert e.sel.caret == 11
+    press(mut e, .Up, ui.Mods { shift: true })
+    assert e.selected() == "\nfghi"
+    press(mut e, .Right)
+    assert e.sel.anchor == 11 && e.sel.caret == 11
+    press(mut e, .Home)
+    assert e.sel.caret == 7
+    press(mut e, .Left)
+    assert e.sel.caret == 6
+    press(mut e, .Char { ch: 'a' }, ui.Mods { cmd: true })
+    assert e.selected() == "abc\nde\nfghi"
+    type_text(mut e, "z")
+    assert e.text() == "z"
+}
+
+test "Up and Down keep the column across a short line" {
+    let e = Editor.new("abcdef\nx\nabcdef")
+    e.select(5, 5)
+    press(mut e, .Down)
+    assert e.sel.caret == 8
+    press(mut e, .Down)
+    assert e.sel.caret == 14
+}
+
+test "a click sets the caret and a double click selects a word" {
+    let e = Editor.new("hello world\nnext")
+    let x = GUTTER_W + 6.0 * 8.0 + 1.0
+    let _ = e.handle(.Press { x, y: TEXT_TOP + 3.0, clicks: 1, extend: false }, GRID)
+    assert e.sel.caret == 6 && e.sel.anchor == 6
+    let _ = e.handle(.Drag { x: GUTTER_W + 16.0, y: TEXT_TOP + LINE_H + 2.0 }, GRID)
+    assert e.selected() == "world\nne"
+    let _ = e.handle(.Press { x, y: TEXT_TOP + 3.0, clicks: 2, extend: false }, GRID)
+    assert e.selected() == "world"
+    let _ = e.handle(.Press { x, y: TEXT_TOP + 3.0, clicks: 3, extend: false }, GRID)
+    assert e.selected() == "hello world\n"
+}
+
+test "long lines wrap after a space and the caret crosses each wrap" {
+    let rows = layout_rows("aaaa bbbb cccc\nd", 10)
+    assert rows.len() == 3
+    assert rows[0].end == 10 && !rows[0].last && rows[1].start == 10 && rows[1].last
+    assert rows[2].line == 1
+    assert layout_rows("abcdefghijkl", 5).len() == 3
+    let e = Editor.new("aaaa bbbb cccc dddd eeee ffff")
+    let seen: u64 = 0
+    while e.sel.caret < e.text().len() {
+        let at = e.sel.caret
+        press(mut e, .Right)
+        assert e.sel.caret == at + 1
+        seen += 1
+    }
+    assert seen == 29
+}
+
+test "accents, wide characters, emoji and CRLF stay whole" {
+    let family = "👨‍👩‍👧"
+    let e = Editor.new("é漢$family\r\nz")
+    press(mut e, .Right)
+    assert e.sel.caret == 2 && e.col_of(2) == 1
+    press(mut e, .Right)
+    assert e.sel.caret == 5 && e.col_of(5) == 3
+    press(mut e, .Right)
+    assert e.sel.caret == 5 + family.len()
+    press(mut e, .Right)
+    assert e.sel.caret == 5 + family.len() + 2
+    press(mut e, .Backspace)
+    press(mut e, .Backspace)
+    assert e.text() == "é漢z"
+}
+
+test "a reload keeps the caret and can be undone" {
+    let e = Editor.new("one\ntwo\nthree")
+    e.select(9, 9)
+    let _ = e.replace_text("one\n2\ntwo\nthree")
+    assert e.text() == "one\n2\ntwo\nthree" && e.sel.caret == 11
+    let _ = e.replace_text("é")
+    let _ = e.replace_text("è")
+    assert e.text() == "è"
+    let _ = e.undo()
+    let _ = e.undo()
+    assert e.text() == "one\n2\ntwo\nthree"
+}
+
+test "the view follows the caret" {
+    let text = ""
+    for i in 0..100 { text.push("line $i\n") }
+    let e = Editor.new(text)
+    press(mut e, .Down, ui.Mods { cmd: true })
+    assert e.sel.caret == e.text().len() && e.scroll > 1500.0
+    press(mut e, .Up, ui.Mods { cmd: true })
+    assert e.scroll == 0.0
+    let _ = e.handle(.Scroll(-50.0), GRID)
+    assert e.scroll == 0.0
+}
+
+test "the editor leaves other shortcuts alone" {
+    assert !editor_wants(.Char { ch: 's' }, ui.Mods { cmd: true })
+    assert !editor_wants(.Char { ch: '1' }, ui.Mods { cmd: true })
+    assert !editor_wants(.Escape, PLAIN)
+    assert !editor_wants(.Tab, ui.Mods { shift: true })
+    assert editor_wants(.Tab, PLAIN) && editor_wants(.Char { ch: 'c' }, ui.Mods { cmd: true })
+}

@@ -1,0 +1,228 @@
+/// Canvas figures: Mermaid scenes, formulas and colored code.
+namespace bm.app
+
+/// Cap height of the math font as a fraction of its size. `trim_cap` places text by it.
+priv const MATH_CAP: f32 = 0.66
+priv const CODE_LINE: f32 = 19.0
+
+pub fn math_size(s: Shell, tex: str, display: bool) -> ui.Size {
+    if s.ready.math.get_view(math_key(tex, display)) is .Some(r) {
+        match r {
+            .Ready { layout, .. } => ui.Size { w: layout.width + 2.0, h: layout.height + layout.depth }
+            .Failed { .. } => ui.Size { w: tex.len().to_f32() * 8.0 + 10.0, h: 20.0 }
+        }
+    } else {
+        ui.Size { w: 20.0, h: 20.0 }
+    }
+}
+
+/// Draws a formula in the middle of a box. A formula with an error shows its source.
+pub fn draw_math(s: Shell, mut v: ui.View<Msg>, p: Place, key: str, tex: str, display: bool, w: f32, h: f32) {
+    let k = p.look
+    let .Some(r) = s.ready.math.get_view(math_key(tex, display)) else { return }
+    match r {
+        .Failed { .. } => {
+            let style = v.style(ui.Style { color: .Some(k.danger), font: ui.Font.sized(MONO_PT, ui.FACE_MONO) })
+            v.text_box(key, tex, .Fixed(w), .Fixed(h), style)
+        }
+        .Ready { layout, ink } => {
+            let fit = if layout.width > w && w > 0.0 { w / layout.width } else { 1.0 }
+            let left = (w - layout.width * fit) / 2.0
+            let tall = (layout.height + layout.depth) * fit
+            // A short inline formula shares the baseline of the text around it.
+            let base = if !display && tall < 22.0 { h / 2.0 + 5.2 } else { (h - tall) / 2.0 + layout.height * fit }
+            v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                v.describe(0, tex)
+                for i in 0..layout.items.len() {
+                    let color = from_rgba(ink)
+                    if i < layout.item_colors.len() && layout.item_colors[i] is .Some(c) { color = ui.Color.srgb(c.r, c.g, c.b, c.a.to_f32() / 255.0) }
+                    match layout.items[i] {
+                        .Glyph { x, y, size, codepoint, .. } => {
+                            let one = ""
+                            one.push_char(std.text.Char.check(codepoint) ?? std.text.Char(0xFFFD))
+                            math_text(mut v, one, left + x * fit, base - y * fit, size * fit, color)
+                        }
+                        .Text { x, y, size, byte_off, byte_len } => {
+                            let from = byte_off.to_u64()
+                            let run: view str = layout.text[from..from + byte_len.to_u64()]
+                            math_text(mut v, run, left + x * fit, base - y * fit, size * fit, color)
+                        }
+                        .Rule { x, y, width, height } => {
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + x * fit, y: base - (y + height) * fit, w: width * fit, h: height * fit }, fill: color })
+                        }
+                        .Line { .. } => {}
+                    }
+                }
+                v.canvas_static("lines", ui.Size { w, h }) { mut c =>
+                    for item in layout.items {
+                        if item is .Line { x0, y0, x1, y1, thickness } {
+                            c.line(ui.canvas.Pt.new(left + x0 * fit, base - y0 * fit), ui.canvas.Pt.new(left + x1 * fit, base - y1 * fit), ui.canvas.StrokeStyle { width: thickness * fit, ink: from_rgba(ink), caps: ui.CAP_ROUND })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn math_text(mut v: ui.View<Msg>, text: str, x: f32, base: f32, size: f32, color: ui.Color) {
+    // The host clips glyphs to the box, and an integral sign is taller than a capital.
+    let h = size * 3.0
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y: base - (h + size * MATH_CAP) / 2.0, w: size * 4.0 + 400.0, h }, color, font: ui.Font.sized(size, FACE_MATH), trim_cap: true })
+}
+
+/// Draws a Mermaid scene, or a card with the error and the source.
+pub fn draw_mermaid(s: Shell, mut v: ui.View<Msg>, p: Place, src: str, width: f32) {
+    let .Some(r) = s.ready.mermaid.get_view(src) else { return }
+    match r {
+        .Failed { message, line, col } => {
+            let at = if line > 0 { " (line $line, column $col)" } else { "" }
+            draw_failure(mut v, p, "Mermaid cannot draw this diagram$at", message, src, width)
+        }
+        .Ready(scene) => {
+            let k = p.look
+            let room = width - 24.0
+            let scale = if scene.width * scene.fit_scale > room { room / scene.width } else { scene.fit_scale }
+            let size = ui.Size { w: scene.width * scale, h: scene.height * scale }
+            let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.text, 0.03)), radius: 8.0, border: .Some(k.border), border_w: 1.0 })
+            v.col("diagram", ui.Box { w: .Fixed(width), align: .Center, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+                draw_scene(mut v, scene, scale, size)
+            }
+        }
+    }
+}
+
+priv fn draw_scene(mut v: ui.View<Msg>, scene: mermaid.Scene, scale: f32, size: ui.Size) {
+    v.stack("scene", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        let words = ""
+        for l in scene.labels { words.push("${l.text} ") }
+        v.describe(0, words)
+        for f in scene.fills {
+            match f {
+                .Rect { x, y, w, h, radius, corners, color, .. } => {
+                    let half = (if w < h { w } else { h }) * scale / 2.0
+                    let r = match corners { .Capsule | .Circle => half, .Sharp => 0.0, .Rounded => radius * scale }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x * scale, y: y * scale, w: w * scale, h: h * scale }, fill: from_rgba(color), radius: r })
+                }
+                .Tris { from, len, color, .. } => {
+                    for i in from.to_u64()..(from + len).to_u64() {
+                        let t = scene.tris[i]
+                        v.tri(ui.engine.tri_solid(t.a.x * scale, t.a.y * scale, t.b.x * scale, t.b.y * scale, t.c.x * scale, t.c.y * scale, from_rgba(color), 1.0, ui.engine.NO_CLIP, t.sharp_bits))
+                    }
+                }
+            }
+        }
+        // One canvas holds 256 strokes at most, and it drops the others.
+        let from: u64 = 0
+        let sheet: u64 = 0
+        while from < scene.strokes.len() {
+            let to = if scene.strokes.len() - from > ui.canvas.CTX_STROKES { from + ui.canvas.CTX_STROKES } else { scene.strokes.len() }
+            v.canvas_static("strokes$sheet", size) { mut c =>
+                for i in from..to { draw_stroke(mut c, scene.strokes[i], scale) }
+            }
+            from = to
+            sheet += 1
+        }
+        // The labels go last, over the strokes.
+        v.stack("labels", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+            for l in scene.labels {
+                let face: u8 = if l.font.mono { ui.FACE_MONO } else if l.font.italic { FACE_ITALIC } else if l.font.weight >= 600 { ui.FACE_SEMIBOLD } else if l.font.weight >= 500 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+                let align: ui.TextAlign = match l.align { .Left => .Left, .Center => .Center, .Right => .Right }
+                let _ = v.paint_text(l.text, ui.PaintText { at: ui.Rect { x: l.x * scale, y: l.y * scale, w: l.w * scale, h: l.h * scale }, color: from_rgba(l.color), font: ui.Font.aligned(l.font.size_pt * scale, face, align) })
+            }
+        }
+    }
+}
+
+priv fn draw_stroke(mut c: ui.canvas.Ctx, st: mermaid.Stroke, scale: f32) {
+    let dashed = st.dash_period > 0.0
+    let style = ui.canvas.StrokeStyle {
+        width: st.width * scale
+        ink: from_rgba(st.color)
+        dash_period: st.dash_period * scale
+        dash_duty: if dashed { st.dash_duty } else { 1.0 }
+        caps: (if st.round_cap { ui.CAP_ROUND } else { 0 }) | (if dashed { ui.CAP_DASH } else { 0 })
+    }
+    let a = ui.canvas.Pt.new(st.p0.x * scale, st.p0.y * scale)
+    let b = ui.canvas.Pt.new(st.p1.x * scale, st.p1.y * scale)
+    match st.kind {
+        .Line => c.line(a, b, style)
+        .QuadBezier => c.quad_bezier(a, ui.canvas.Pt.new(st.ctrl.x * scale, st.ctrl.y * scale), b, style)
+        // An arc keeps its two angles in `ctrl` and its radius in `p1.x`.
+        .Arc => c.arc(a, st.p1.x * scale, st.ctrl.x, st.ctrl.y, style)
+    }
+}
+
+/// The card for a block that the app cannot draw.
+pub fn draw_failure(mut v: ui.View<Msg>, p: Place, title: str, detail: str, src: str, width: f32) {
+    let k = p.look
+    let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.danger, 0.10)), radius: 8.0, border: .Some(wash(p.bg, k.danger, 0.45)), border_w: 1.0 })
+    v.col("failure", ui.Box { w: .Fixed(width), gap: 6.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+        v.text("title", title, v.style(ui.Style { color: .Some(k.danger), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+        v.text("detail", detail, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
+        v.text("source", src.trim_end(), v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(12.0, ui.FACE_MONO) }))
+    }
+}
+
+pub fn draw_code(s: Shell, mut v: ui.View<Msg>, p: Place, lang: str, code: str, width: f32) {
+    let k = p.look
+    let font = ui.Font.sized(MONO_PT, ui.FACE_MONO)
+    let cell = v.measure_text("0", font)
+    let fit = ((width - 28.0) / (if cell > 1.0 { cell } else { 8.0 })).to_u64()
+    let cols: u64 = if fit < 8 { 8 } else { fit }
+    let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.text, 0.05)), radius: 8.0, border: .Some(k.border), border_w: 1.0 })
+    v.col("code", ui.Box { w: .Fixed(width), gap: 4.0, pad: ui.Insets.xy(14.0, 10.0), style: card }) { mut v =>
+        if !lang.is_empty() {
+            v.text("lang", lang, v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) }))
+        }
+        let .Some(lines) = s.ready.code.get_view(code_key(lang, code)) else { return }
+        let count: u64 = 0
+        for i in 0..lines.len() { count += wrap_cells(lines[i].text, cols) }
+        v.stack("text", ui.Box { w: .Fill, h: .Fixed(count.to_f32() * CODE_LINE) }) { mut v =>
+            v.describe(0, code)
+            let row: u64 = 0
+            for i in 0..lines.len() {
+                let line: view bm.diagram.HighlightedLine = lines[i]
+                for span in line.spans {
+                    paint_cells(mut v, line.text, span.start, span.end, cols, 0.0, row.to_f32() * CODE_LINE, CODE_LINE, cell, from_rgba(span.color))
+                }
+                row += wrap_cells(line.text, cols)
+            }
+        }
+    }
+}
+
+/// The number of rows of a code line that breaks after `cols` cells.
+priv fn wrap_cells(text: str, cols: u64) -> u64 {
+    let n = cells_between(text, 0, text.len())
+    if n == 0 { 1 } else { (n + cols - 1) / cols }
+}
+
+/// Paints one byte range of a line on the cell grid. ASCII runs stay together. Each other
+/// cluster gets its own cell, so a fallback font cannot move the text after it.
+/// Call it before the open group gets a child.
+pub fn paint_cells(mut v: ui.View<Msg>, text: str, from: u64, to: u64, cols: u64, x: f32, y: f32, line_h: f32, cell: f32, color: ui.Color) {
+    let font = ui.Font.sized(MONO_PT, ui.FACE_MONO)
+    let col = cells_between(text, 0, from)
+    let at = from
+    while at < to {
+        let start = at
+        let start_col = col
+        while at < to && text.byte(at) >= ' ' && text.byte(at) < 127 && (at == start || col % cols != 0) && next_cluster(text, at) == at + 1 {
+            at += 1
+            col += 1
+        }
+        if at == start {
+            let next = next_cluster(text, at)
+            col += cluster_cells(text, at, next)
+            at = if next > to { to } else { next }
+            if text.byte(start) < ' ' { continue }
+        }
+        let run: view str = text[start..at]
+        let _ = v.paint_text(run, ui.PaintText {
+            at: ui.Rect { x: x + (start_col % cols).to_f32() * cell, y: y + (start_col / cols).to_f32() * line_h, w: (at - start + 2).to_f32() * cell, h: line_h }
+            color
+            font
+        })
+    }
+}
