@@ -1,0 +1,148 @@
+/// The window contents: sidebar, editor pane, preview pane and mode toggle.
+/// `draw` reads the state and `on` changes it. Neither touches the disk.
+namespace bm.app
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Edit, Split, Preview }
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    SetMode(Mode)
+    /// A position in `Shell.vault.entries`.
+    Open(u64)
+}
+
+pub struct Shell {
+    pub mode: Mode = .Split
+    pub vault: bm.vault.Vault
+    /// The path of the open note, relative to the vault. Empty for no note.
+    pub open_rel: str = ""
+    pub source: str = ""
+    pub doc: bm.doc.Doc = bm.doc.Doc {}
+    /// The last disk error, shown under the panes.
+    pub status: str = ""
+    pub book: Option<ui.SharedDocument> = .None
+    pub pane: Option<ui.authority.Owner> = .None
+}
+
+/// `ui.app.run` gives its only window this number. An editor pane that is
+/// mounted for another window draws nothing.
+priv const MAIN_WINDOW: u64 = 1
+priv const PREVIEW_WIDTH: f32 = 520.0
+
+pub fn Shell.new(move vault: bm.vault.Vault) -> Shell { Shell { vault } }
+
+/// Shows `source` as the note `rel` in both panes.
+pub fn Shell.show(mut s: Shell, rel: str, source: str) {
+    s.open_rel = rel.clone()
+    s.source = source.clone()
+    s.doc = bm.doc.parse(source)
+    s.status = ""
+    s.pane = .None
+    s.book = .None
+    let .Some(book) = ui.SharedDocument.new(ui.key("note"), source.clone(), ui.doc.HistoryLimit {}, 2) else { return }
+    s.pane = book.mount(ui.key("editor"), MAIN_WINDOW)
+    s.book = .Some(move book)
+}
+
+pub fn draw(s: Shell, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let page = v.style(ui.Style { bg: .Some(t.bg) })
+    v.row("root", ui.Box { h: .Fill, style: page }) { mut v =>
+        draw_sidebar(s, mut v, t)
+        v.col("main", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.row("bar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                mode_button(mut v, s.mode, .Edit, "edit", "Edit")
+                mode_button(mut v, s.mode, .Split, "split", "Split")
+                mode_button(mut v, s.mode, .Preview, "preview", "Preview")
+            }
+            v.row("panes", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+                if s.mode != .Preview { draw_editor(s, mut v, t) }
+                if s.mode != .Edit { draw_preview(s, mut v, t) }
+            }
+            if !s.status.is_empty() { v.text("status", s.status, v.style(ui.Style { color: .Some(t.muted) })) }
+        }
+    }
+}
+
+/// Handles messages that need no disk access. `main` handles `Open`.
+pub fn on(mut s: Shell, msg: Msg) {
+    match msg {
+        .SetMode(mode) => s.mode = mode
+        .Open(_) => {}
+    }
+}
+
+priv fn mode_button(mut v: ui.View<Msg>, current: Mode, mode: Mode, key: str, label: str) {
+    let kind: ui.kit.ButtonKind = if current == mode { .Primary } else { .Secondary }
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm }, .Dark, .SetMode(mode))
+}
+
+priv fn draw_sidebar(s: Shell, mut v: ui.View<Msg>, t: ui.Theme) {
+    let panel = v.style(ui.Style { bg: .Some(t.surface) })
+    let folder = v.style(ui.Style { color: .Some(t.muted) })
+    let row = ui.Style { color: .Some(t.text), radius: 6.0, pad: ui.Insets.xy(8.0, 4.0), hover_bg: .Some(t.border) }
+    let note = v.style(row)
+    let selected = v.style(ui.Style { bg: .Some(t.border), ..row })
+    v.scroll("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 2.0, pad: ui.Insets.all(12.0), style: panel }) { mut v =>
+        for i in 0..s.vault.entries.len() {
+            let e: view bm.vault.VaultEntry = s.vault.entries[i]
+            if !e.is_dir && !e.is_note() { continue }
+            let indent = e.depth.to_f32() * 12.0
+            v.row_ix(i, ui.Box { pad: ui.Insets { left: indent } }) { mut v =>
+                if e.is_dir {
+                    v.text("folder", e.name, folder)
+                } else {
+                    v.button_styled("note", e.name, if e.rel == s.open_rel { selected } else { note }, .Open(i))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_editor(s: Shell, mut v: ui.View<Msg>, t: ui.Theme) {
+    let ink = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_MONO) })
+    v.scroll("edit", ui.Box { h: .Fill }) { mut v =>
+        if s.book is .Some(book) && s.pane is .Some(pane) {
+            v.editor_styled("source", "Markdown source", book, pane, ink)
+        }
+    }
+}
+
+/// Stage 1 preview: one text line for each block. It calls each `bm.diagram`
+/// entry point, so the build proves that the packages link together.
+priv fn draw_preview(s: Shell, mut v: ui.View<Msg>, t: ui.Theme) {
+    let body = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let head = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(22.0, ui.FACE_MEDIUM) })
+    v.scroll("preview", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        for i in 0..s.doc.blocks.len() {
+            let style = if s.doc.blocks[i].kind is .Heading { .. } { head } else { body }
+            v.item_styled(i, block_label(s.doc.blocks[i]), style)
+        }
+    }
+}
+
+priv fn block_label(b: bm.doc.Block) -> str {
+    match b.kind {
+        .Heading { inlines, .. } => plain_text(inlines)
+        .Paragraph(inlines) => plain_text(inlines)
+        .MermaidBlock(src) => match bm.diagram.layout_mermaid(src, .Dark, PREVIEW_WIDTH) {
+            .Ready(scene) => "Mermaid diagram with ${scene.labels.len()} labels"
+            .Failed { message, .. } => "Mermaid: $message"
+        }
+        .CodeBlock { lang, code } => "Code with ${bm.diagram.highlight_code(lang, code, .Dark).len()} lines"
+        .MathBlock(tex) => match bm.diagram.render_math(tex, true, .Dark) {
+            .Ready { layout, .. } => "Formula with ${layout.items.len()} items"
+            .Failed { message, .. } => "Math: $message"
+        }
+        _ => "This block type has no preview yet."
+    }
+}
+
+priv fn plain_text(inlines: Vec<bm.doc.Inline>) -> str {
+    let out = ""
+    for x in inlines {
+        if x.kind is .Text(text) { out.push(text) }
+    }
+    out
+}

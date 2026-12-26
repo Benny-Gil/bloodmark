@@ -1,0 +1,10 @@
+Package {
+    name: "bm.diagram"
+    caps: []
+    deps: [
+        Dep { name: "mermaid", source: .Blood, caps: [] }
+        Dep { name: "color", source: .Blood, caps: [] }
+        Dep { name: "syntax", source: .Blood, caps: [] }
+        Dep { name: "math.tex", source: .Blood, caps: [] }
+    ]
+}

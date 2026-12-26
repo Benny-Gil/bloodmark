@@ -1,0 +1,75 @@
+namespace bm.vault
+
+priv fn sample_vault() -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v/guides/deep")?
+    std.sys.write_text("/v/welcome.md", "# Welcome")?
+    std.sys.write_text("/v/guides/Setup.md", "# Setup")?
+    std.sys.write_text("/v/guides/deep/Setup.md", "# Deep")?
+    std.sys.write_text("/v/guides/logo.png", "png")?
+    std.sys.write_text("/v/.hidden.md", "no")?
+    scan_vault("/v")?
+}
+
+test "scan_vault lists folders and files in path order" {
+    provide { std.sys.MemFs } {
+        let vault = sample_vault()?
+        let rels = [e.rel.clone() for e in vault.entries]
+        assert rels == ["guides", "guides/Setup.md", "guides/deep", "guides/deep/Setup.md", "guides/logo.png", "welcome.md"]
+        assert vault.entries[0].is_dir && vault.entries[0].depth == 0
+        assert vault.entries[1] == VaultEntry { rel: "guides/Setup.md", name: "Setup", is_dir: false, depth: 1 }
+        assert !vault.entries[4].is_note()
+        assert (try scan_vault("/missing")).is_err()
+    }
+}
+
+test "quick_switch ranks notes and respects the limit" {
+    provide { std.sys.MemFs } {
+        let vault = sample_vault()?
+        let hits = quick_switch(vault, "wel", 10)
+        assert hits.len() == 1
+        assert hits[0].rel == "welcome.md" && hits[0].name == "welcome"
+        assert quick_switch(vault, "setup", 1).len() == 1
+        assert quick_switch(vault, "", 10).len() == 3
+    }
+}
+
+test "resolve_wikilink prefers paths, then the shortest matching name" {
+    provide { std.sys.MemFs } {
+        let vault = sample_vault()?
+        assert resolve_wikilink(vault, "welcome.md", "setup") == .Some("guides/Setup.md")
+        assert resolve_wikilink(vault, "guides/deep/Setup.md", "Setup") == .Some("guides/deep/Setup.md")
+        assert resolve_wikilink(vault, "welcome.md", "guides/deep/Setup") == .Some("guides/deep/Setup.md")
+        assert resolve_wikilink(vault, "welcome.md", "guides/logo.png") == .Some("guides/logo.png")
+        assert resolve_wikilink(vault, "welcome.md", "nope") is .None
+    }
+}
+
+test "save_note and load_note keep the text" {
+    provide { std.sys.MemFs } {
+        let _ = sample_vault()?
+        save_note("/v/welcome.md", "# Olá\n")?
+        assert load_note("/v/welcome.md")? == "# Olá\n"
+    }
+}
+
+test "poll_changed reports external edits and accepts own saves" {
+    provide { std.sys.MemFs } {
+        let _ = sample_vault()?
+        let state = PollState.new()
+        let paths: Vec<str> = ["/v/welcome.md", "/v/new.md"]
+        assert poll_changed(mut state, paths).is_empty()
+        assert poll_changed(mut state, paths).is_empty()
+
+        std.sys.write_text("/v/welcome.md", "# Edited elsewhere")?
+        std.sys.write_text("/v/new.md", "hi")?
+        assert poll_changed(mut state, paths) == [
+            Change { path: "/v/welcome.md", kind: .Modified },
+            Change { path: "/v/new.md", kind: .Created },
+        ]
+
+        save_note("/v/welcome.md", "# Saved by the app")?
+        state.accept("/v/welcome.md")
+        std.sys.Fs.remove("/v/new.md")?
+        assert poll_changed(mut state, paths) == [Change { path: "/v/new.md", kind: .Removed }]
+    }
+}

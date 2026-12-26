@@ -1,0 +1,37 @@
+/// Live reload by polling. ARCHITECTURE.md gives the reason that this package
+/// does not use `watch`.
+namespace bm.vault
+
+pub fn PollState.new() -> PollState { PollState {} }
+
+/// Compares each path with the last call and returns the differences.
+/// The first call for a path records it and reports nothing. A folder is
+/// `Modified` when an entry in it appears or goes away: scan the vault again.
+pub fn poll_changed(mut state: PollState, paths: Vec<str>) -> Vec<Change> needs { std.sys.Fs } {
+    let out: Vec<Change> = []
+    for path in paths {
+        let now = stamp(path)
+        if state.seen.get_view(path) is .Some(before) {
+            let kind: Option<ChangeKind> = match (before.clone(), now) {
+                (.None, .Some(_)) => .Some(.Created)
+                (.Some(_), .None) => .Some(.Removed)
+                (.Some(a), .Some(b)) => if a == b { .None } else { .Some(.Modified) }
+                (.None, .None) => .None
+            }
+            if kind is .Some(k) { out.push(Change { path: path.clone(), kind: k }) }
+        }
+        state.seen.insert(path.clone(), now)
+    }
+    out
+}
+
+/// Records the current file. Call it after `save_note`, so the next poll does
+/// not report the write that the app made.
+pub fn PollState.accept(mut state: PollState, path: str) needs { std.sys.Fs } {
+    state.seen.insert(path.clone(), stamp(path))
+}
+
+priv fn stamp(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(path)).ok()?
+    .Some(FileStamp { modified_ns: st.modified.ns, len: st.len, inode: st.inode })
+}

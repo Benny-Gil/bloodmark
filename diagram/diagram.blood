@@ -1,0 +1,61 @@
+/// The entry points of `bm.diagram`. No function here fails: bad input gives a
+/// `Failed` value that the preview shows in place of the drawing.
+namespace bm.diagram
+
+const MATH_INLINE_PT: f32 = 15.0
+const MATH_DISPLAY_PT: f32 = 18.0
+
+pub fn layout_mermaid(src: str, theme: DiagramTheme, max_width: f32) -> MermaidRender {
+    let style = mermaid.Style { max_width, ..mermaid_style(theme) }
+    try {
+        let diagram = mermaid.parse(src)?
+        MermaidRender.Ready(mermaid.layout(diagram, style)?)
+    } catch {
+        e => MermaidRender.Failed { message: mermaid_message(e), line: e.line(), col: e.col() }
+    }
+}
+
+pub fn highlight_code(lang: str, code: str, theme: DiagramTheme) -> Vec<HighlightedLine> {
+    let lexer = syntax.start(lang)
+    let out: Vec<HighlightedLine> = []
+    for line in code.lines() {
+        let runs: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut runs)
+        let spans = [CodeSpan { start: r.start, end: r.end, tone: r.tone, color: tone_color(r.tone, theme) } for r in runs]
+        out.push(HighlightedLine { text: line.clone(), spans })
+    }
+    out
+}
+
+pub fn render_math(tex: str, display: bool, theme: DiagramTheme) -> MathRender {
+    let options = if display { math.tex.LayoutOptions.display(MATH_DISPLAY_PT) } else { math.tex.LayoutOptions.inline(MATH_INLINE_PT) }
+    try {
+        MathRender.Ready { layout: math.tex.typeset(tex, options)?, ink: mermaid_style(theme).text }
+    } catch {
+        math.tex.Error.Parse { error } => MathRender.Failed { tex: tex.clone(), message: "LaTeX error at byte ${error.offset}" }
+        math.tex.Error.Layout { .. } => MathRender.Failed { tex: tex.clone(), message: "The formula is too large to draw." }
+    }
+}
+
+priv fn mermaid_style(theme: DiagramTheme) -> mermaid.Style {
+    match theme { .Dark => mermaid.Style.dark(), .Light => mermaid.Style.light() }
+}
+
+priv fn mermaid_message(e: mermaid.Error) -> str {
+    match e {
+        .Empty => "The diagram is empty."
+        .UnsupportedDiagram { header, .. } => "The diagram type `$header` is not supported."
+        .Syntax { message, .. } => message.clone()
+        .LimitExceeded { limit, .. } => "The diagram is larger than the limit of $limit."
+    }
+}
+
+/// Stage 1 palette. Stage 2 extends it to every tone.
+priv fn tone_color(tone: syntax.Tone, theme: DiagramTheme) -> color.Rgba {
+    let style = mermaid_style(theme)
+    match tone {
+        .Comment => style.muted
+        .Keyword | .StringLit | .Number | .Type | .Function => style.node_border
+        _ => style.text
+    }
+}

@@ -1,0 +1,168 @@
+/// The document model for Obsidian and GitHub Flavored Markdown.
+/// Every span is a half-open byte range in the source that `parse` received,
+/// with the frontmatter included.
+namespace bm.doc
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Span.len(s: Span) -> u64 { s.end.saturating_sub(s.start) }
+
+/// A frontmatter value. Nested mappings stay available through `Frontmatter.raw`.
+@derive(Eq, Show)
+pub enum PropertyValue {
+    Empty
+    Text(str)
+    /// The number as written, so the display keeps the format of the author.
+    Number(str)
+    Bool(bool)
+    List(Vec<str>)
+}
+
+@derive(Eq, Show)
+pub struct Property {
+    pub key: str
+    pub value: PropertyValue
+}
+
+@derive(Eq, Show)
+pub struct Frontmatter {
+    /// Covers both `---` fences.
+    pub span: Span
+    /// The YAML between the fences.
+    pub raw: str
+    pub properties: Vec<Property>
+    /// Set when the YAML is not valid. `properties` is then empty.
+    pub error: Option<str> = .None
+}
+
+/// One row of the table of contents.
+@derive(Eq, Show)
+pub struct TocEntry {
+    pub level: u64
+    pub text: str
+    /// Unique in the document. Heading links and scroll targets use it.
+    pub slug: str
+    pub span: Span
+}
+
+@derive(Eq, Show)
+pub struct Doc {
+    pub frontmatter: Option<Frontmatter> = .None
+    pub blocks: Vec<Block> = []
+    pub toc: Vec<TocEntry> = []
+    /// Unique tag names without `#`, in source order.
+    pub tags: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Block {
+    pub span: Span
+    pub kind: BlockKind
+}
+
+@derive(Eq, Show)
+pub enum BlockKind {
+    Heading { level: u64, slug: str, inlines: Vec<Inline> }
+    Paragraph(Vec<Inline>)
+    Quote(Vec<Block>)
+    Callout(Callout)
+    List(List)
+    Table(Table)
+    CodeBlock { lang: str, code: str }
+    MermaidBlock(str)
+    MathBlock(str)
+    EmbedBlock(LinkTarget)
+    Rule
+}
+
+/// An Obsidian callout or a GitHub alert. Both use `> [!kind]`.
+@derive(Eq, Show)
+pub struct Callout {
+    /// Lower case, for example `note`, `warning`, or `tip`.
+    pub kind: str
+    /// Empty when the source has no title. The view then shows `kind`.
+    pub title: Vec<Inline>
+    /// True for `[!kind]-` and `[!kind]+`.
+    pub foldable: bool
+    /// False only for `[!kind]-`.
+    pub default_open: bool
+    pub body: Vec<Block>
+}
+
+@derive(Eq, Show)
+pub struct List {
+    pub ordered: bool
+    /// The first number of an ordered list.
+    pub start: u64
+    pub tight: bool
+    pub items: Vec<ListItem>
+}
+
+@derive(Eq, Show)
+pub struct ListItem {
+    pub span: Span
+    pub task: Option<TaskItem>
+    pub blocks: Vec<Block>
+}
+
+@derive(Copy, Eq, Show)
+pub struct TaskItem {
+    pub checked: bool
+    /// The byte between `[` and `]`. Pass it to `toggle_task`.
+    pub offset: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Alignment { None, Left, Center, Right }
+
+/// `alignments` and each row have the same length as `headers`.
+@derive(Eq, Show)
+pub struct Table {
+    pub alignments: Vec<Alignment>
+    pub headers: Vec<TableCell>
+    pub rows: Vec<Vec<TableCell>>
+}
+
+@derive(Eq, Show)
+pub struct TableCell {
+    pub span: Span
+    pub inlines: Vec<Inline>
+}
+
+/// The parts of `[[target#heading|alias]]`.
+@derive(Eq, Show)
+pub struct LinkTarget {
+    /// Empty for a link into the same note, such as `[[#heading]]`.
+    pub target: str
+    pub heading: Option<str> = .None
+    pub alias: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Inline {
+    pub span: Span
+    pub kind: InlineKind
+}
+
+@derive(Eq, Show)
+pub enum InlineKind {
+    Text(str)
+    Em(Vec<Inline>)
+    Strong(Vec<Inline>)
+    Del(Vec<Inline>)
+    Highlight(Vec<Inline>)
+    Code(str)
+    /// The tag name without `#`.
+    Tag(str)
+    InlineMath(str)
+    Link { url: str, title: Option<str>, children: Vec<Inline> }
+    WikiLink(LinkTarget)
+    Embed(LinkTarget)
+    Image { url: str, alt: str, title: Option<str> }
+    /// `hard` is false for a soft line break.
+    Break { hard: bool }
+}

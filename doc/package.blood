@@ -1,0 +1,8 @@
+Package {
+    name: "bm.doc"
+    caps: []
+    deps: [
+        Dep { name: "md", source: .Blood, caps: [] }
+        Dep { name: "yaml", source: .Blood, caps: [] }
+    ]
+}

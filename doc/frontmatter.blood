@@ -1,0 +1,54 @@
+/// YAML frontmatter, read with the `yaml` package.
+namespace bm.doc
+
+priv fn frontmatter(src: str) -> Option<Frontmatter> {
+    if !src.starts_with("---\n") { return .None }
+    let at: u64 = 4
+    while at < src.len() {
+        let end = line_end(src, at)
+        let line: view str = src[at..end]
+        if line.trim() == "---" {
+            let raw = src[4..at].clone()
+            let span = Span { start: 0, end }
+            return .Some(try {
+                let properties = read_properties(raw)?
+                Frontmatter { span, raw: raw.clone(), properties }
+            } catch {
+                yaml.Error { .. } => Frontmatter { span, raw: raw.clone(), properties: [], error: .Some("The frontmatter is not valid YAML.") }
+            })
+        }
+        at = end + 1
+    }
+    .None
+}
+
+priv fn read_properties(raw: str) -> Vec<Property> fails { yaml.Error } {
+    let tree = yaml.parse(raw)?
+    let out: Vec<Property> = []
+    let .Some(root) = tree.root_id() else { return out }
+    if !(tree.kind(root) is .Map) { return out }
+    let next = tree.first_child(root)
+    while next is .Some(key) {
+        let .Some(value) = tree.next_child(root, key) else { break }
+        out.push(Property { key: tree.as_str(key) ?? "", value: property_value(tree, value) })
+        next = tree.next_child(root, value)
+    }
+    out
+}
+
+priv fn property_value(tree: yaml.Doc, id: yaml.NodeId) -> PropertyValue {
+    if tree.kind(id) is .Seq {
+        let items: Vec<str> = []
+        let next = tree.first_child(id)
+        while next is .Some(item) {
+            if tree.as_str(item) is .Some(text) { items.push(text.clone()) }
+            next = tree.next_child(id, item)
+        }
+        return .List(items)
+    }
+    if tree.is_null(id) { return .Empty }
+    if tree.as_bool(id) is .Some(b) { return .Bool(b) }
+    let text = tree.as_str(id) ?? ""
+    if tree.as_f64(id) is .Some(_) { return .Number(text) }
+    .Text(text)
+}

@@ -1,0 +1,36 @@
+/// Theme colors and the render results for Mermaid, code and math.
+/// Every result is plain geometry, so this package does not depend on `ui`.
+namespace bm.diagram
+
+@derive(Copy, Eq, Show)
+pub enum DiagramTheme { Dark, Light }
+
+/// A Mermaid diagram that is ready to paint, or the reason that it is not.
+pub enum MermaidRender {
+    /// Top-left origin, y down, in points. Apply `scene.fit_scale` when you paint.
+    Ready(mermaid.Scene)
+    /// `line` and `col` are 1-based in the Mermaid source. They are 0 when unknown.
+    Failed { message: str, line: u32, col: u32 }
+}
+
+@derive(Copy)
+pub struct CodeSpan {
+    /// Byte range in `HighlightedLine.text`.
+    pub start: u64
+    pub end: u64
+    pub tone: syntax.Tone
+    pub color: color.Rgba
+}
+
+/// One source line without its line break. The spans cover the whole line in order.
+pub struct HighlightedLine {
+    pub text: str
+    pub spans: Vec<CodeSpan>
+}
+
+/// A formula that is ready to paint, or its source with the reason that it is not.
+pub enum MathRender {
+    /// Baseline origin, y up, in points. An item without a color uses `ink`.
+    Ready { layout: math.tex.MathBox, ink: color.Rgba }
+    Failed { tex: str, message: str }
+}

@@ -1,0 +1,47 @@
+namespace bm.diagram
+
+test "mermaid parses and lays out a simple flowchart" {
+    let diagram = mermaid.parse("flowchart TD\n  A[Start] --> B{Ready?}\n  B -->|yes| C[Ship]\n")?
+    let scene = mermaid.layout(diagram, mermaid.Style.dark())?
+    assert scene.nodes.len() == 3
+    assert scene.edges.len() == 2
+    assert scene.width > 0.0 && scene.height > 0.0
+}
+
+test "layout_mermaid draws flowcharts and sequence diagrams" {
+    let flow = layout_mermaid("flowchart LR\n  A --> B\n", .Dark, 600.0)
+    assert flow is .Ready(scene) && scene.nodes.len() == 2
+    let seq = layout_mermaid("sequenceDiagram\n  participant E as Editor\n  participant V as Vault\n  E->>V: save_note\n  V-->>E: done\n  Note over E,V: poll_changed\n", .Light, 600.0)
+    assert seq is .Ready(scene) && scene.labels.len() > 0
+}
+
+test "layout_mermaid turns invalid source into a message" {
+    assert layout_mermaid("", .Dark, 600.0) is .Failed { .. }
+    let bad = layout_mermaid("flowchart TD\n  A[Start --> B\n", .Dark, 600.0)
+    let .Failed { message, line, .. } = bad else { assert false; return }
+    assert !message.is_empty()
+    assert line == 2
+    assert layout_mermaid("gantt\n  title x\n", .Dark, 600.0) is .Failed { .. }
+}
+
+test "highlight_code covers each line with spans" {
+    let lines = highlight_code("rust", "fn main() {\n    // hi\n}\n", .Dark)
+    assert lines.len() == 3
+    assert lines[0].spans[0].tone is .Keyword
+    for line in lines {
+        let at: u64 = 0
+        for s in line.spans {
+            assert s.start == at
+            at = s.end
+        }
+        assert at == line.text.len()
+    }
+}
+
+test "render_math lays out a formula and reports bad source" {
+    let ok = render_math("E = mc^2", false, .Dark)
+    let .Ready { layout, .. } = ok else { assert false; return }
+    assert layout.width > 0.0 && layout.items.len() > 0
+    assert render_math("\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}", true, .Dark) is .Ready { .. }
+    assert render_math("\\frac{1}{", true, .Light) is .Failed { .. }
+}

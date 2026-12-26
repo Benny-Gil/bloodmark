@@ -1,0 +1,49 @@
+/// A vault is a folder of notes. Relative paths use `/` and have no leading `/`.
+namespace bm.vault
+
+@derive(Eq, Show)
+pub struct VaultEntry {
+    pub rel: str
+    /// The file name. A note has no `.md` extension here.
+    pub name: str
+    pub is_dir: bool
+    /// 0 for an entry directly in the root.
+    pub depth: u64
+}
+
+@derive(Eq, Show)
+pub struct SwitchMatch {
+    pub rel: str
+    pub name: str
+    /// Higher is better. Compare scores only inside one result.
+    pub score: i64
+}
+
+pub struct Vault {
+    pub root: str
+    /// Folders come before their contents, in path order.
+    pub entries: Vec<VaultEntry>
+    /// Lower-case name to positions in `entries`. It holds files only.
+    pub index: Map<str, Vec<u64>>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind { Created, Modified, Removed }
+
+@derive(Eq, Show)
+pub struct Change {
+    pub path: str
+    pub kind: ChangeKind
+}
+
+/// What `poll_changed` last saw. Keep one value for the life of the window.
+pub struct PollState {
+    priv seen: Map<str, Option<FileStamp>> = Map.new()
+}
+
+@derive(Copy, Eq)
+priv struct FileStamp {
+    modified_ns: i64
+    len: u64
+    inode: u64
+}

@@ -1,0 +1,49 @@
+namespace bm.app
+
+priv const SOURCE: str = "# Hello\n\nSome text\n"
+
+priv fn sample_shell() -> Shell {
+    let note = bm.vault.VaultEntry { rel: "a.md", name: "a", is_dir: false, depth: 0 }
+    let shell = Shell.new(bm.vault.Vault { root: "/v", entries: [note], index: Map.new() })
+    shell.show("a.md", SOURCE)
+    shell
+}
+
+priv fn update(mut s: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, msg)
+    move cmds
+}
+
+test "the shell draws a sidebar, an editor and a preview" {
+    let s = sample_shell()
+    let w = ui.Scene.open<Msg>(256, 1200.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root = ui.key("root")
+    let panes = root.child("main").child("panes")
+    assert w.rect_of(root.child("sidebar")) is .Some(r) && r.w == 220.0
+    assert w.rect_of(panes.child("edit").child("source")) is .Some(r) && r.w > 300.0
+    assert w.rect_of(panes.child("preview")) is .Some(r) && r.w > 300.0
+    assert sh.runs > 0
+}
+
+test "the mode toggle hides one pane" {
+    let s = sample_shell()
+    let w = ui.Scene.open<Msg>(256, 1200.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let main = ui.key("root").child("main")
+    w.input_with(mut s, .Activate { id: main.child("bar").child("preview") }, draw, update)
+    assert s.mode == .Preview
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(main.child("panes").child("edit")) is .None
+    assert w.rect_of(main.child("panes").child("preview")) is .Some(r) && r.w > 700.0
+}
+
+test "the shell also draws through the native window type" {
+    let s = sample_shell()
+    let w = ui.Scene.open<Msg>(256, 1200.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root")) is .Some(r) && r.w == 1200.0 && r.h == 780.0
+}

@@ -1,0 +1,56 @@
+namespace bm.doc
+
+test "parse reads frontmatter, headings and paragraphs with source spans" {
+    let src = "---\ntitle: Welcome\ntags: [blood, notes]\ndraft: true\nrank: 1.50\n---\n# Hello\n\nSome text\n"
+    let doc = parse(src)
+    let .Some(fm) = doc.frontmatter else { assert false; return }
+    assert fm.properties.len() == 4
+    assert fm.properties[0] == Property { key: "title", value: .Text("Welcome") }
+    assert fm.properties[1] == Property { key: "tags", value: .List(["blood", "notes"]) }
+    assert fm.properties[2] == Property { key: "draft", value: .Bool(true) }
+    assert fm.properties[3] == Property { key: "rank", value: .Number("1.50") }
+    assert fm.error is .None
+
+    assert doc.toc.len() == 1
+    assert doc.toc[0].text == "Hello"
+    assert doc.blocks.len() == 2
+    let head = doc.blocks[0].span
+    assert src[head.start..head.end] == "# Hello"
+    let para = doc.blocks[1].span
+    assert src[para.start..para.end] == "Some text"
+}
+
+test "invalid frontmatter keeps the raw text and reports an error" {
+    let doc = parse("---\na: [1, 2\n---\nbody\n")
+    let .Some(fm) = doc.frontmatter else { assert false; return }
+    assert fm.raw == "a: [1, 2\n"
+    assert fm.properties.is_empty()
+    assert fm.error is .Some(_)
+    assert doc.blocks.len() == 1
+}
+
+test "toggle_task flips one marker and refuses a stale offset" {
+    let src = "- [ ] one\n- [x] två\n"
+    assert toggle_task(src, 3) == .Some("- [x] one\n- [x] två\n")
+    assert toggle_task(src, 13) == .Some("- [ ] one\n- [ ] två\n")
+    assert toggle_task(src, 0) is .None
+    assert toggle_task(src, 4) is .None
+    assert toggle_task(src, 999) is .None
+}
+
+/// Stage 2 can build `Doc` from `md` events. This test fixes the span contract
+/// that such a parser needs: `Batch.source_span` maps text back to the source.
+test "md events map back to source spans" {
+    let src = "> # Quoted\n\nplain\n"
+    let found: Vec<Span> = []
+    md.parse_events(src, .Gfm) { batch, mut _inlines =>
+        for event in batch.events {
+            if event is .Heading { text, .. } {
+                let s = batch.source_span(text)
+                found.push(Span { start: s.start, end: s.end })
+            }
+        }
+    }
+    assert found.len() == 1
+    assert src[found[0].start..found[0].end] == "Quoted"
+}

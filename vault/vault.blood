@@ -1,0 +1,94 @@
+/// The entry points of `bm.vault`. Each function that uses the disk needs only
+/// `std.sys.Fs`, so tests can provide `std.sys.MemFs`.
+namespace bm.vault
+
+pub fn VaultEntry.is_note(e: VaultEntry) -> bool { !e.is_dir && is_note_path(e.rel) }
+
+/// Lists the vault and respects `.gitignore`. Hidden files are not listed.
+pub fn scan_vault(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    // `walk` reports a missing root as text, so read the root first.
+    let _ = std.sys.Fs.list(root)?
+    let entries: Vec<VaultEntry> = []
+    let walker = walk.Walk.new(walk.Options.new([root.clone()]))
+    while walker.next() is .Some(found) {
+        if found.rel.is_empty() || found.rel == "." { continue }
+        let rel = found.rel.clone()
+        let is_dir = found.kind is .Dir
+        let name = display_name(rel)
+        let depth = rel.split("/").len() - 1
+        entries.push(VaultEntry { rel, name, is_dir, depth })
+    }
+    entries.sort_by { a, b => a.rel.cmp(b.rel) }
+    let index: Map<str, Vec<u64>> = Map.new()
+    for i in 0..entries.len() {
+        if entries[i].is_dir { continue }
+        index.push_entry(entries[i].name.lower(), i)
+    }
+    Vault { root: root.clone(), entries, index }
+}
+
+/// Ranks notes by a fuzzy match on the path. An empty query gives the first notes.
+pub fn quick_switch(vault: Vault, query: str, limit: u64) -> Vec<SwitchMatch> {
+    let notes: Vec<u64> = []
+    let paths: Vec<str> = []
+    for i in 0..vault.entries.len() {
+        if !vault.entries[i].is_note() { continue }
+        notes.push(i)
+        paths.push(without_note_extension(vault.entries[i].rel))
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let out: Vec<SwitchMatch> = []
+    for hit in matcher.rank_lines(query, paths, limit, .Fuzzy) {
+        let e: view VaultEntry = vault.entries[notes[hit.index]]
+        out.push(SwitchMatch { rel: e.rel.clone(), name: e.name.clone(), score: hit.score })
+    }
+    out
+}
+
+/// Finds the file for a wikilink target without its `#heading` and `|alias`.
+/// The order is: path from the root, path from the folder of `from_rel`, then
+/// the name anywhere in the vault. The shortest path wins a tie.
+pub fn resolve_wikilink(vault: Vault, from_rel: str, target: str) -> Option<str> {
+    let wanted = target.trim()
+    if wanted.is_empty() { return .None }
+    let folder = std.path.parent(from_rel) ?? ""
+    if find_path(vault, wanted) is .Some(rel) { return .Some(rel.clone()) }
+    if find_path(vault, std.path.normalize(std.path.join(folder, wanted))) is .Some(rel) { return .Some(rel.clone()) }
+    let best: Option<str> = .None
+    if vault.index.get_view(without_note_extension(wanted).lower()) is .Some(hits) {
+        for k in 0..hits.len() {
+            let rel = vault.entries[hits[k]].rel.clone()
+            if best is .Some(b) && b.len() <= rel.len() { continue }
+            best = .Some(rel)
+        }
+    }
+    best
+}
+
+pub fn load_note(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+/// Replaces the file in one step, so a crash cannot leave a partial note.
+pub fn save_note(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, content)?
+}
+
+priv fn find_path(vault: Vault, wanted: str) -> Option<str> {
+    let as_note = "$wanted.md"
+    for e in vault.entries {
+        if !e.is_dir && (e.rel == wanted || e.rel == as_note) { return .Some(e.rel.clone()) }
+    }
+    .None
+}
+
+priv fn is_note_path(rel: str) -> bool { rel.lower().ends_with(".md") }
+
+priv fn without_note_extension(rel: str) -> str {
+    if is_note_path(rel) { rel[..rel.len() - 3].clone() } else { rel.clone() }
+}
+
+priv fn display_name(rel: str) -> str {
+    let parts = rel.split("/")
+    without_note_extension(parts[parts.len() - 1])
+}
