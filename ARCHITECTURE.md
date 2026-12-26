@@ -76,7 +76,11 @@ The contract:
 - `TaskItem.offset` is the byte between `[` and `]`. `toggle_task` returns `.None` for any other byte.
 - `%%comments%%` do not appear in the model.
 
-`toggle_task` and the frontmatter reader are complete. `parse` is a stub: it knows ATX headings and plain paragraphs only, and it makes the slugs `h0`, `h1` and so on.
+`md` finds the blocks, and `doc/inlines.blood` parses the inline text, because `md` does not know the Obsidian syntax. `doc/emphasis.blood` applies the CommonMark delimiter rules to `*` and `_`:
+
+- `***both***` and `___both___` give `Em` around `Strong`. `**_both_**` gives `Strong` around `Em`, and `*__both__*` gives `Em` around `Strong`.
+- An underscore inside a word, such as `snake_case`, is plain text.
+- A delimiter without a partner stays in the text.
 
 ## `bm.diagram`
 
@@ -90,6 +94,7 @@ pub enum MathRender { Ready { layout: math.tex.MathBox, ink: color.Rgba }, Faile
 pub fn layout_mermaid(src: str, theme: DiagramTheme, max_width: f32) -> MermaidRender
 pub fn highlight_code(lang: str, code: str, theme: DiagramTheme) -> Vec<HighlightedLine>
 pub fn render_math(tex: str, display: bool, theme: DiagramTheme) -> MathRender
+pub fn pretty_math(tex: str) -> str
 ```
 
 No function fails. Bad input gives `Failed`, and the preview shows its message.
@@ -99,7 +104,26 @@ No function fails. Bad input gives `Failed`, and the preview shows its message.
 - `color.Rgba` and `ui.Color` both hold linear `r`, `g`, `b`, `a` values. Copy the fields without a conversion.
 - `CodeSpan` ranges are byte ranges in `HighlightedLine.text`. They cover the line without gaps.
 
-All three functions work. The code palette is a stub with three colors.
+- `pretty_math` turns common LaTeX into readable Unicode. `MathRender.Failed.message` starts with this text and then gives the reason.
+
+`highlight_code` uses `pkg/syntax`. The names ignore case:
+
+| Language | Names |
+|---|---|
+| Blood | `blood` |
+| Rust | `rust`, `rs` |
+| Swift | `swift` |
+| Kotlin | `kotlin`, `kt`, `kts` |
+| WebScript | `javascript`, `js`, `jsx`, `mjs`, `cjs`, `typescript`, `ts`, `tsx`, `mts`, `cts` |
+| Python | `python`, `python3`, `py`, `py3` |
+| Shell | `shell`, `sh`, `bash`, `zsh`, `ksh`, `fish`, `console` |
+| Json | `json`, `jsonc`, `json5` |
+| C | `c`, `h`, `cc`, `cpp`, `cxx`, `c++`, `hpp`, `hxx`, `m`, `mm`, `objc`, `obj-c`, `objectivec`, `objective-c` |
+| Sql | `sql`, `tsql`, `mysql`, `plsql`, `sqlite`, `sqlite3`, `postgres`, `postgresql` |
+| Config | `yaml`, `yml`, `toml` |
+| Diff | `diff`, `patch`, `udiff` |
+
+`pkg/syntax` has no lexer for `markdown`, `html`, `css` or `go`. These names, and all unknown names, give one plain span for each line.
 
 ## `bm.vault`
 
@@ -110,23 +134,57 @@ pub struct Vault { root: str, entries: Vec<VaultEntry>, index: Map<str, Vec<u64>
 pub enum ChangeKind { Created, Modified, Removed }
 pub struct Change { path: str, kind: ChangeKind }
 pub struct PollState { .. }
+pub struct BadNotePath { path: str, reason: str }
+pub enum EmbedLoad {
+    Note { rel: str, content: str, chain: Vec<str> }
+    Attachment(str)
+    Missing
+    Cycle(str)
+    TooDeep
+    Unreadable(str)
+}
+pub const MAX_EMBED_DEPTH: u64 = 5
 
 pub fn scan_vault(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError }
 pub fn quick_switch(vault: Vault, query: str, limit: u64) -> Vec<SwitchMatch>
 pub fn resolve_wikilink(vault: Vault, from_rel: str, target: str) -> Option<str>
+pub fn load_embed(vault: Vault, from_rel: str, target: str, chain: Vec<str>, max_depth: u64) -> EmbedLoad needs { std.sys.Fs }
 pub fn load_note(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
 pub fn save_note(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError }
+pub fn create_note(root: str, rel_path: str, initial_content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadNotePath }
 pub fn poll_changed(mut state: PollState, paths: Vec<str>) -> Vec<Change> needs { std.sys.Fs }
+pub fn mark_saved(mut state: PollState, path: str) needs { std.sys.Fs }
 pub fn PollState.new() -> PollState
 pub fn PollState.accept(mut state: PollState, path: str) needs { std.sys.Fs }
 pub fn VaultEntry.is_note(e: VaultEntry) -> bool
+pub fn is_note_path(rel: str) -> bool
+pub fn display_name(rel: str) -> str
 ```
 
-- `scan_vault` skips hidden files and respects `.gitignore`. It lists attachments too, so an embed can find an image.
-- `resolve_wikilink` takes the target without `#heading` and `|alias`. `bm.doc.LinkTarget.target` has this form.
-- `load_note`, `save_note` and `poll_changed` take full paths. Join `vault.root` and `rel` with `std.path.join`.
-- `poll_changed` reports nothing on the first call for a path. Add the vault folders to `paths` to find new files, and scan again when a folder is `Modified`.
-- Call `state.accept(path)` after `save_note`. The next poll then does not report the write of the app.
+`load_note`, `save_note`, `poll_changed` and `mark_saved` take full paths. Join `vault.root` and `rel` with `std.path.join`.
+
+### Scan and search
+
+- A note has the extension `.md` or `.markdown`, in any case.
+- `scan_vault` skips hidden files and `node_modules`, and respects `.gitignore`. It lists attachments too, so an embed can find an image. If `root` is a file, the vault holds only that file.
+- A folder comes directly before its contents. In each folder the order is folders, notes, other files. Each group is alphabetical and ignores case.
+- `quick_switch` ignores case and returns notes only. It reads operators such as `!` and `^` as plain text. Each word must match the name or the path, and a match in the name has a higher score. An empty query gives the first notes in alphabetical order. A `limit` of 0 gives an empty result.
+
+### Links and embeds
+
+- `resolve_wikilink` ignores `#heading` and `|alias` in the target.
+- The nearest match wins: the folder of the note, then the closest parent folder, then the shortest path.
+- A target with a folder must match that folder. `[[wrong/note]]` does not fall back to a `note` in a different folder.
+- `load_embed` loads one level. The caller parses `content` and calls again for each embed in it. Pass an empty `chain` for the open note, and pass `rel` and `chain` of `EmbedLoad.Note` for the next level.
+- The chain finds a cycle, so one note can still appear two times side by side.
+
+### Changes on the disk
+
+- `save_note` is atomic: a crash does not leave a partial note. It keeps links and file permissions. It does not look for an external edit.
+- `create_note` makes the missing folders, adds `.md` when the path has no note extension, and returns the relative path. An existing file gives an `IoError` of the kind `Exists`.
+- `create_note` fails with `BadNotePath` for a path that is empty or absolute, that leaves the vault, or that a scan hides. `reason` is text for the user.
+- `poll_changed` reports nothing on the first call for a path. A folder is `Modified` only when an entry in it appears or goes away. Scan the vault again after that.
+- Call `mark_saved` for the note directly after `save_note` or `create_note`. Do not call it for the folder, because that hides a new file of another program.
 
 ### Why live reload polls
 
@@ -141,11 +199,42 @@ Polling needs only `std.sys.Fs`. The window has few open files, so a `stat` for 
 
 ## `bm.app`
 
-- `app/shell.blood` holds `Shell` (the state), `Msg`, `draw` and `on`. These functions do not touch the disk, so a test can run them without a window.
-- `app/main.blood` provides the host services, opens the vault from the first argument, and handles messages that need the disk.
-- `app/app_tests.blood` drives the shell with `ui.Scene`, `ui.FakeShell` and `ui.Window.headless`.
+| File | Job |
+|---|---|
+| `main.blood` | Reads the arguments, opens the vault and runs `ui.app.Runner` |
+| `state.blood` | `Shell` (the state), `Msg`, and `on`, the only function that changes the state |
+| `desk.blood` | The `Desk` service: the text clipboard and web links |
+| `editor.blood`, `editor_view.blood` | The editor model, and its drawing and input |
+| `shell.blood` | The toolbar, the sidebar, the status line and the dialogs |
+| `prepared.blood` | Diagrams, code colors, formulas, links and embeds that stay between frames |
+| `preview.blood`, `flow.blood`, `figures.blood` | The blocks, the wrapped rich text and the canvas figures |
+| `look.blood` | The colors and the font faces |
 
-The data flow is: `bm.vault.load_note`, then `Shell.show`, then `bm.doc.parse`, then `draw`. The preview calls `bm.diagram` for each code, Mermaid and math block. The stub draws one text line for each block.
+The data flow is: `bm.vault.load_note`, then `bm.doc.parse`, then `Prepared.gather`, then `draw`. `draw` does not touch the disk. `on` uses only `std.sys.Fs` and `Desk`, so the tests drive the window with `ui.Scene`, `std.sys.MemFs` and a clipboard in a file.
+
+### Editor
+
+The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `ui.app.Runner`. It does not use `v.editor`, for the reason in the `ui` section below. The app draws the caret and the selection on a monospace cell grid.
+
+`package.blood` declares `ffi: Ffi {}`, because `Desk.Live` calls the macOS text clipboard through `ui.WindowHost`. `Desk.open_url` accepts only `http`, `https` and `mailto` links.
+
+### Files
+
+- **New notes:** `+ New` calls `bm.vault.create_note`. The status line shows the `BadNotePath` reason, and the name field stays open.
+- **Saves:** `write_note` reads the disk first and refuses to replace text that the user did not see. It calls `mark_saved` directly after `save_note`.
+- **Embeds:** `Prepared` calls `load_embed` with `MAX_EMBED_DEPTH`. It keeps one result for each chain and target, because the same target can be a cycle in one place only. Each result without a note shows a card.
+- **Embed limit:** One page loads a maximum of 64 embedded notes. The others show a card.
+- **Unsaved notes:** A note with unsaved edits stays in memory when another note opens.
+
+### Command line
+
+| Argument | Meaning |
+|---|---|
+| `[path]` | A vault folder or one note. The default is `samples` |
+| `--mode edit\|split\|preview` | The first view. The default is `split` |
+| `--theme dark\|light` | The first theme. The default is `dark` |
+| `--headless-render <png>` | Renders to a file without a window. The `ui` host reads this flag |
+| `--frames <n>` | The number of frames for `--headless-render` |
 
 ## Blood v0.0.23 quirks
 
@@ -174,7 +263,7 @@ The data flow is: `bm.vault.load_note`, then `Shell.show`, then `bm.doc.parse`, 
 ### `ui`
 
 - **`v.editor` does not accept typing under `ui.app.run`.** It draws the text and takes the focus. Only `ui.Scene.edit_document` changes a `SharedDocument`, and `ui.app.run` does not give the scene to the app.
-- To edit text, keep a `ui.doc.Document` in the state, draw it, and put `v.on_input` on the container. Send a message for `.Text` and `.Key`, and call `Document.apply` in `on`. A headless test of this method passed for text and Enter. The app must draw the caret and the selection.
+- To edit text, keep a `ui.doc.Document` in the state, draw it, and put `v.on_input` on the container. `bm.app` uses this method.
 - An alternative is `ui.app.Runner`: take the window slot with `take_slot`, call `edit_document` on `slot.session.scene`, and give the slot back with `restore_slot`. No test covers this method.
 - An editor pane must be mounted for the window that draws it. The first window of `ui.app.run` and `ui.Scene.open` has the number 1. A wrong number draws nothing and gives no error.
 - `v.canvas` draws a maximum of 256 strokes and 128 triangles. Use `v.tris` for a large Mermaid scene.
