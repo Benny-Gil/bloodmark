@@ -605,4 +605,7 @@ test "text counts and link checks" {
     let (words, chars) = count_text("one  two\nthrée")
     assert words == 3 && chars == 13
     assert is_web_url("HTTPS://x.y") && !is_web_url("javascript:alert(1)") && !is_web_url("/etc/passwd")
+    assert !is_web_url("https://example.com/\nnext")
+    assert !is_web_url("https://example.com/a b")
+    assert !is_web_url("mailto:a@b.c\n")
 }

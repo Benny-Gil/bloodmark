@@ -112,6 +112,7 @@ priv fn write_new(path: str, content: str) needs { std.sys.Fs } fails { std.sys.
 priv fn bad_path_reason(rel_path: str) -> Option<str> {
     if rel_path.trim().is_empty() { return .Some("the path is empty") }
     if rel_path.contains("\0") { return .Some("the path contains a NUL byte") }
+    if has_unsafe_name_byte(rel_path) { return .Some("the path contains `:`, `\\` or a control character") }
     if rel_path.starts_with("/") { return .Some("the path is absolute") }
     let segments = rel_path.split("/")
     for s in segments {
@@ -193,6 +194,15 @@ priv fn score_note(mut matcher: fuzzy.Matcher, words: Vec<str>, e: VaultEntry) -
         }
     }
     .Some(total)
+}
+
+/// `:` breaks the macOS Finder path mapping. `\` breaks a vault on Windows.
+priv fn has_unsafe_name_byte(rel: str) -> bool {
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b < 32 || b == 127 || b == ':' || b == '\\' { return true }
+    }
+    false
 }
 
 priv fn has_skipped_segment(segments: Vec<str>) -> bool {

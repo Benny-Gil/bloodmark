@@ -251,7 +251,7 @@ priv fn refuses(rel: str) -> bool needs { std.sys.Fs } {
 test "create_note refuses a path outside the vault or a hidden path" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/v")?
-        for rel in ["", "  ", "/etc/x", "../x", "a/../../x", "a/..", "./x", "a//b", "a/", "a/ /b", "a\0b", ".md", ".git/x", "node_modules/x"] {
+        for rel in ["", "  ", "/etc/x", "../x", "a/../../x", "a/..", "./x", "a//b", "a/", "a/ /b", "a\0b", ".md", ".git/x", "node_modules/x", "foo:bar", "foo\\bar", "a\nb", "a\tb"] {
             assert refuses(rel)
         }
         assert std.sys.Fs.list("/v")?.is_empty()

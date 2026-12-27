@@ -23,6 +23,11 @@ pub layer Desk.Live(host: u64): Desk needs { ui.WindowHost, std.sys.Process } {
 }
 
 pub fn is_web_url(url: str) -> bool {
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        // A space or a control byte can change how `open` reads the argument.
+        if b <= 32 || b == 127 { return false }
+    }
     let low = url.lower()
-    low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:")
+    (low.starts_with("https://") && low.len() > 8) || (low.starts_with("http://") && low.len() > 7) || (low.starts_with("mailto:") && low.len() > 7)
 }

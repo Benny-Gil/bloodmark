@@ -182,7 +182,7 @@ pub fn display_name(rel: str) -> str
 
 - `save_note` is atomic: a crash does not leave a partial note. It keeps links and file permissions. It does not look for an external edit.
 - `create_note` makes the missing folders, adds `.md` when the path has no note extension, and returns the relative path. An existing file gives an `IoError` of the kind `Exists`.
-- `create_note` fails with `BadNotePath` for a path that is empty or absolute, that leaves the vault, or that a scan hides. `reason` is text for the user.
+- `create_note` fails with `BadNotePath` for a path that is empty or absolute, that leaves the vault, that a scan hides, or that contains `:`, `\`, or a control character. `reason` is text for the user.
 - `poll_changed` reports nothing on the first call for a path. A folder is `Modified` only when an entry in it appears or goes away. Scan the vault again after that.
 - Call `mark_saved` for the note directly after `save_note` or `create_note`. Do not call it for the folder, because that hides a new file of another program.
 
@@ -216,7 +216,7 @@ The data flow is: `bm.vault.load_note`, then `bm.doc.parse`, then `Prepared.gath
 
 The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `ui.app.Runner`. It does not use `v.editor`, for the reason in the `ui` section below. The app draws the caret and the selection on a monospace cell grid.
 
-`package.blood` declares `ffi: Ffi {}`, because `Desk.Live` calls the macOS text clipboard through `ui.WindowHost`. `Desk.open_url` accepts only `http`, `https` and `mailto` links.
+`package.blood` declares `ffi: Ffi {}`, because `Desk.Live` calls the macOS text clipboard through `ui.WindowHost`. `Desk.open_url` accepts only `http`, `https` and `mailto` links. It rejects a link that has a space or a control character.
 
 ### Files
 
