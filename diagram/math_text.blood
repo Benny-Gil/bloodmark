@@ -120,7 +120,9 @@ priv fn read_command(tex: str, at: u64, end: u64) -> (str, u64) {
         while i < end && is_ascii_alpha(tex.byte(i)) { i += 1 }
         return (tex[start..i].clone(), i)
     }
-    (tex[start..(i + 1)].clone(), i + 1)
+    // A non-letter command is one full character, which can be multi-byte.
+    let next = next_char_end(tex, start, end)
+    (tex[start..next].clone(), next)
 }
 
 priv fn read_atom(tex: str, at: u64, end: u64) -> (u64, u64, u64) {

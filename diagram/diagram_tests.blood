@@ -179,6 +179,42 @@ test "render_math recovers from malformed and unsupported TeX" {
     assert pretty_math("x^2").contains("²")
 }
 
+test "pretty_math and render_math keep a unicode command without a trap" {
+    let pretty = pretty_math("\\α + \\😀")
+    assert pretty.contains("α")
+    assert pretty.contains("😀")
+    let bad = render_math("\\α + \\unknown", false, .Dark)
+    match bad {
+        .Failed { message, .. } => assert !message.is_empty()
+        .Ready { layout, .. } => assert layout.items.len() > 0
+    }
+    let drawn = render_math("α + β", false, .Dark)
+    if drawn is .Ready { layout, .. } {
+        for item in layout.items {
+            if item is .Text { byte_off, byte_len, .. } {
+                let from = byte_off.to_u64()
+                let stop = from + byte_len.to_u64()
+                assert layout.text.is_char_boundary(from) && layout.text.is_char_boundary(stop)
+                let _ = layout.text[from..stop]
+            }
+        }
+    }
+}
+
+test "highlight_code keeps utf-8 spans on character boundaries" {
+    let lines = highlight_code("rust", "let s = \"Café 🌿\";\n", .Dark)
+    assert lines.len() == 1
+    for s in lines[0].spans {
+        assert lines[0].text.is_char_boundary(s.start) && lines[0].text.is_char_boundary(s.end)
+        let _ = lines[0].text[s.start..s.end]
+    }
+}
+
+test "layout_mermaid recovers from invalid unicode source" {
+    let bad = layout_mermaid("flowchart TD\n  A[Café] -->\n", .Dark, 400.0)
+    assert bad is .Failed { .. } || bad is .Ready(_)
+}
+
 priv fn unique_colors(lines: Vec<HighlightedLine>) -> u64 {
     let seen: Vec<color.Rgba> = []
     for line in lines {
