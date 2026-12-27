@@ -17,6 +17,8 @@ priv fn parse_until(src: str, mut at: u64, end: u64, closer: u8, mut tags: Vec<s
         if at >= end { break }
         if closer != 0 && at_closer(src, at, end, closer) { break }
         if src.byte(at) == '\n' {
+            // A CRLF line keeps `\r` out of the shown text.
+            if text.ends_with("\r") { text = text[..text.len() - 1].clone() }
             let hard = text_hard_break(text)
             if hard { trim_break_spaces(mut text) }
             if !text.is_empty() {
@@ -30,7 +32,7 @@ priv fn parse_until(src: str, mut at: u64, end: u64, closer: u8, mut tags: Vec<s
             text_start = at
             continue
         }
-        if src.byte(at) == '\\' && at + 1 < end {
+        if src.byte(at) == '\\' && at + 1 < end && is_ascii_punct(src.byte(at + 1)) {
             if !text.is_empty() {
                 out.push(Inline { span: Span { start: text_start, end: at }, kind: .Text(text.clone()) })
                 text = ""
@@ -301,7 +303,7 @@ priv fn read_bracket(src: str, at: u64, end: u64) -> Option<Label> {
     let depth: u64 = 1
     while i < end {
         if src.byte(i) == '\\' && i + 1 < end {
-            i += 2
+            i = next_char(src, i + 1, end)
             continue
         }
         if src.byte(i) == '[' { depth += 1 }
@@ -339,7 +341,7 @@ priv fn read_dest(src: str, at: u64, end: u64) -> Option<Dest> {
     while i < end {
         let b = src.byte(i)
         if b == '\\' && i + 1 < end {
-            i += 2
+            i = next_char(src, i + 1, end)
             continue
         }
         if b == '(' { depth += 1 }
@@ -419,6 +421,11 @@ priv fn is_trail_punct(b: u8) -> bool {
     b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')'
 }
 
+/// CommonMark lets a backslash escape ASCII punctuation only.
+priv fn is_ascii_punct(b: u8) -> bool {
+    (b >= '!' && b <= '/') || (b >= ':' && b <= '@') || (b >= '[' && b <= '`') || (b >= '{' && b <= '~')
+}
+
 priv fn read_inline_math(src: str, at: u64, end: u64) -> Option<Hit> {
     if at + 1 >= end || src.byte(at) != '$' { return .None }
     if src.byte(at + 1) == '$' { return .None }
@@ -427,7 +434,7 @@ priv fn read_inline_math(src: str, at: u64, end: u64) -> Option<Hit> {
     let i = at + 1
     while i < end {
         if src.byte(i) == '\\' && i + 1 < end {
-            i += 2
+            i = next_char(src, i + 1, end)
             continue
         }
         if src.byte(i) == '$' && (i == 0 || src.byte(i - 1) != ' ') && src.byte(i - 1) != '\\' {
@@ -508,7 +515,7 @@ priv fn find_closer(src: str, from: u64, end: u64, closer: u8) -> Option<u64> {
             }
         }
         if src.byte(i) == '\\' && i + 1 < end {
-            i += 2
+            i = next_char(src, i + 1, end)
             continue
         }
         if at_closer(src, i, end, closer) { return .Some(i) }

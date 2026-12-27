@@ -42,7 +42,7 @@ priv fn find_emphasis(src: str, at: u64, end: u64) -> Option<EmphasisEnd> {
             }
         }
         if b == '\\' {
-            i += 2
+            i = if i + 1 < end { next_char(src, i + 1, end) } else { i + 1 }
             continue
         }
         if b != ch {
@@ -96,9 +96,16 @@ priv fn delim_run(src: str, at: u64) -> DelimRun {
     DelimRun {
         len: stop - start
         end: stop
-        opens: left && (!word || !right || is_punct(before))
-        closes: right && (!word || !left || is_punct(after))
+        opens: left && (!word || !right || is_word_edge(src, std.text.char_start_before(src, start)))
+        closes: right && (!word || !left || is_word_edge(src, stop))
     }
 }
 
 priv fn is_punct(b: u8) -> bool { b > ' ' && b < 127 && !is_ascii_alnum(b) }
+
+/// Tells if the character at `at` is not part of a word. A zero-width character,
+/// such as a combining mark, belongs to the word before it.
+priv fn is_word_edge(src: str, at: u64) -> bool {
+    let c = std.text.decode_char(src, at).c
+    !std.text.is_alphanumeric(c) && std.text.char_width(c) > 0
+}

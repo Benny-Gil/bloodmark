@@ -342,12 +342,187 @@ test "toggle_task works after frontmatter, CRLF, comments and unicode" {
     assert back.contains("[ ]")
 }
 
+test "combining marks and unicode punctuation keep source spans" {
+    let src = "Café —*both*— and 👨‍👩‍👧\n"
+    let doc = parse(src)
+    assert spans_are_boundaries(src, doc)
+    assert doc_plain(doc).contains("both")
+    assert outline_of("—_both_—") == "—i(both)—"
+}
+
+test "an underscore inside a unicode word is plain text" {
+    for src in ["é_b_é", "中_文_字", "e\u{301}_b_e", "_a_é", "é_a_"] {
+        assert outline_of(src) == src
+    }
+    assert outline_of("“_a_”") == "“i(a)”"
+    assert outline_of("_a_") == "i(a)"
+    assert outline_of("**中文。**后") == "b(中文。)后"
+}
+
 test "utf-8 paragraphs keep source spans" {
     let src = "Café 🌿\n"
     let doc = parse(src)
     assert doc.blocks.len() == 1
     let span = doc.blocks[0].span
     assert src[span.start..span.end] == "Café 🌿"
+}
+
+test "a backslash keeps a following unicode character" {
+    let src = "see \\é and \\😀.\n"
+    let doc = parse(src)
+    let text = doc_plain(doc)
+    assert text.contains("é")
+    assert text.contains("😀")
+    assert spans_are_boundaries(src, doc)
+}
+
+test "CRLF paragraphs drop the carriage return and keep a hard break" {
+    let src = "one\r\ntwo\\\r\nthree\r\n"
+    let doc = parse(src)
+    let text = doc_plain(doc)
+    assert !text.contains("\r")
+    match doc.blocks[0].kind {
+        .Paragraph(inlines) => {
+            let hard = false
+            for item in inlines {
+                if item.kind is .Break { hard: true } { hard = true }
+            }
+            assert hard
+        }
+        _ => assert false
+    }
+}
+
+test "CRLF headings and code blocks drop the carriage return" {
+    let src = "# Title\r\n\r\n```\r\ncode\r\n```\r\n"
+    let doc = parse(src)
+    assert !doc_plain(doc).contains("\r")
+    assert doc.toc.len() == 1 && doc.toc[0].text == "Title"
+}
+
+test "a backslash before a line end is a hard break" {
+    let src = "line\\\nnext\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .Paragraph(inlines) => {
+            let hard = false
+            for item in inlines {
+                if item.kind is .Break { hard: true } { hard = true }
+            }
+            assert hard
+        }
+        _ => assert false
+    }
+}
+
+test "code spans hide wiki links, math, comments, tags and highlights" {
+    let src = "Use `[[wiki]] $$x$$ %%no%% #tag ==hi==` here.\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .Paragraph(inlines) => {
+            assert inlines_plain(inlines).contains("[[wiki]]")
+            assert !has_wiki(inlines, "wiki", .None, .None)
+            assert count_math(inlines) == 0
+        }
+        _ => assert false
+    }
+    assert !doc.tags.contains("tag")
+    assert doc_plain(doc).contains("%%no%%")
+}
+
+test "tables keep an escaped pipe in one cell" {
+    let src = "| a | b |\n| --- | --- |\n| x \\| y | z |\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .Table(table) => {
+            assert table.headers.len() == 2
+            assert table.rows.len() == 1
+            assert table.rows[0].len() == 2
+            assert cell_plain(table.rows[0][0]).contains("|")
+            assert cell_plain(table.rows[0][1]) == "z"
+        }
+        _ => assert false
+    }
+}
+
+test "nested callouts keep the inner callout" {
+    let src = "> [!note] Outer\n> > [!tip] Inner\n> > Body\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .Callout(outer) => {
+            assert outer.kind == "note"
+            let saw = false
+            for block in outer.body {
+                if block.kind is .Callout(inner) {
+                    assert inner.kind == "tip"
+                    saw = true
+                }
+            }
+            assert saw
+        }
+        _ => assert false
+    }
+}
+
+test "a self heading embed has an empty target" {
+    let src = "![[#Heading]]\n"
+    let doc = parse(src)
+    match doc.blocks[0].kind {
+        .EmbedBlock(link) => {
+            assert link.target.is_empty()
+            assert link.heading == .Some("Heading")
+        }
+        _ => assert false
+    }
+}
+
+priv fn spans_are_boundaries(src: str, doc: Doc) -> bool {
+    spans_in_blocks(src, doc.blocks)
+}
+
+priv fn spans_in_blocks(src: str, blocks: Vec<Block>) -> bool {
+    for block in blocks {
+        if !src.is_char_boundary(block.span.start) || !src.is_char_boundary(block.span.end) { return false }
+        match block.kind {
+            .Heading { inlines, .. } | .Paragraph(inlines) => {
+                if !spans_in_inlines(src, inlines) { return false }
+            }
+            .Quote(body) => { if !spans_in_blocks(src, body) { return false } }
+            .Callout(c) => {
+                if !spans_in_inlines(src, c.title) || !spans_in_blocks(src, c.body) { return false }
+            }
+            .List(list) => {
+                for item in list.items {
+                    if !spans_in_blocks(src, item.blocks) { return false }
+                }
+            }
+            .Table(table) => {
+                for cell in table.headers {
+                    if !spans_in_inlines(src, cell.inlines) { return false }
+                }
+                for row in table.rows {
+                    for cell in row {
+                        if !spans_in_inlines(src, cell.inlines) { return false }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn spans_in_inlines(src: str, inlines: Vec<Inline>) -> bool {
+    for item in inlines {
+        if !src.is_char_boundary(item.span.start) || !src.is_char_boundary(item.span.end) { return false }
+        match item.kind {
+            .Em(xs) | .Strong(xs) | .Del(xs) | .Highlight(xs) | .Link { children: xs, .. } => {
+                if !spans_in_inlines(src, xs) { return false }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 test "welcome sample parses the advertised features" {
