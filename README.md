@@ -1,34 +1,43 @@
 # Bloodmark
 
-Fast native macOS Markdown and Mermaid editor written in Blood, with Obsidian and GitHub Flavored Markdown support.
+A native macOS editor with a live preview for Obsidian and GitHub Flavored Markdown notes, written in [Blood](https://github.com/anomalyco/blood) and drawn with Metal.
+
+![Bloodmark Demo](docs/demo.gif)
+
+> [!WARNING]
+> Bloodmark is pre-alpha software, and it uses a pre-alpha language. Keep a backup of your notes.
 
 ## Features
 
-- **Editor and live preview:** Edit, Split and Preview modes, with undo and redo, a text clipboard, and word and character counts.
+- **Editor and live preview:** Edit, Split and Preview modes. The preview changes with each keystroke. The editor has undo, redo, a text clipboard, and word and character counts.
 - **GitHub Flavored Markdown:** tables, task lists, strikethrough, alerts, autolinks and fenced code. A click on a checkbox in the preview changes the note.
-- **Obsidian syntax:** `[[wikilinks]]`, `![[embeds]]`, `==highlights==`, `#tags`, `%%comments%%`, properties and foldable callouts.
-- **Diagrams, math and code:** Mermaid diagrams, LaTeX formulas and code colors for 12 language groups. A block with an error shows a message.
-- **Vault:** a folder tree, a quick switcher and new notes. Bloodmark reads `.md` and `.markdown` files and respects `.gitignore`.
-- **Safe files:** atomic saves, reload after an external edit, and a warning before a save can replace the text of another program.
+- **Obsidian syntax:** `[[wikilinks]]`, `![[embeds]]`, `==highlights==`, `#tags`, `%%comments%%`, YAML properties and foldable callouts.
+- **Diagrams, math and code:** Mermaid diagrams, LaTeX formulas in STIX Two Math, and code colors for 12 language groups. A block with an error shows a message.
+- **Vault and quick switcher:** a folder tree, a fuzzy note search and new notes. Bloodmark reads `.md` and `.markdown` files and respects `.gitignore`.
+- **Safe files:** atomic saves and live reload after an external edit. Bloodmark shows a warning before a save can replace the text of another program.
 - **Themes:** dark and light.
 
-An image shows as a card with its name. Bloodmark does not draw the picture yet.
+## Requirements
+
+- macOS 15 or later on Apple Silicon
+- Xcode Command Line Tools 16.3 or later (`xcode-select --install`)
+- [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
 
 ## Build and run
 
-You need Blood 0.0.23, Clang 16 or later, and macOS 15 or later on Apple Silicon.
-
 ```sh
-blood build bm.app.main -o bloodmark && ./bloodmark [path]
+git clone https://github.com/Benny-Gil/bloodmark.git
+cd bloodmark
+blood build bm.app.main -o bloodmark && ./bloodmark samples
 ```
 
-`path` is a vault folder or one note. Without a path, Bloodmark opens `samples`.
+The general form is `./bloodmark [path] [flags]`. `path` is a vault folder or one note. Without a path, Bloodmark opens `samples`.
 
 | Flag | Meaning |
 |---|---|
 | `--mode edit\|split\|preview` | The first view. The default is `split` |
 | `--theme dark\|light` | The first theme. The default is `dark` |
-| `--headless-render <png> --frames <n>` | Draws `n` frames without a window and saves a PNG file |
+| `--headless-render <png> --frames <n>` | Draws a maximum of `n` frames without a window and saves the last one as a PNG file |
 
 ```sh
 ./bloodmark samples --mode preview --theme light --headless-render preview.png --frames 5
@@ -38,16 +47,29 @@ blood build bm.app.main -o bloodmark && ./bloodmark [path]
 
 | Keys | Action |
 |---|---|
-| Command 1, 2, 3 | Edit, Split or Preview mode |
-| Command E | Next mode |
-| Command B | Show or hide the sidebar |
-| Command O | Quick switcher. Use Up, Down, Enter and Escape in the list |
-| Command N | New note. Enter creates it, and Escape cancels |
-| Command S | Save |
-| Command Z, Shift Command Z | Undo, redo |
-| Command X, C, V, A | Cut, copy, paste, select all |
+| <kbd>⌘1</kbd> <kbd>⌘2</kbd> <kbd>⌘3</kbd> | Edit, Split or Preview mode |
+| <kbd>⌘E</kbd> | Next mode |
+| <kbd>⌘B</kbd> | Show or hide the sidebar |
+| <kbd>⌘O</kbd> | Quick switcher. Use <kbd>↑</kbd>, <kbd>↓</kbd>, <kbd>Return</kbd> and <kbd>Esc</kbd> in the list |
+| <kbd>⌘N</kbd> | New note. <kbd>Return</kbd> creates it, and <kbd>Esc</kbd> cancels |
+| <kbd>⌘S</kbd> | Save |
+| <kbd>⌘Z</kbd> <kbd>⇧⌘Z</kbd> | Undo, redo |
+| <kbd>⌘X</kbd> <kbd>⌘C</kbd> <kbd>⌘V</kbd> <kbd>⌘A</kbd> | Cut, copy, paste, select all |
 
-## Development
+## Architecture
+
+Bloodmark is a Blood workspace with four packages. The first three do not depend on each other.
+
+| Package | Job |
+|---|---|
+| [`bm.doc`](doc/) | Parses Markdown into a document model. It has no host access |
+| [`bm.diagram`](diagram/) | Lays out Mermaid, code and math as plain geometry. It has no host access |
+| [`bm.vault`](vault/) | Scans, searches, loads, saves and polls notes |
+| [`bm.app`](app/) | Draws the window and owns the state |
+
+[ARCHITECTURE.md](ARCHITECTURE.md) describes the contracts of the packages and the known problems of Blood 0.0.23.
+
+Run these commands before you send a change:
 
 ```sh
 blood check
@@ -55,4 +77,14 @@ blood lint
 blood test
 ```
 
-[ARCHITECTURE.md](ARCHITECTURE.md) describes the packages, their contracts and the known problems of Blood v0.0.23.
+## Status and known limits
+
+- **Images:** an image shows as a card with its name. Bloodmark does not draw the picture.
+- **Section embeds of the same note:** `![[#Heading]]` shows a card that says that a note cannot be inside itself. `![[note#Heading]]` works for a different note.
+- **Embedded notes:** a checkbox in an embedded note shows its state, but it does not react to a click.
+- **Platform:** Bloodmark supports macOS on Apple Silicon only. There is no signed app or installer.
+- **Language:** a new Blood version can break the build, because Blood has no compatibility promise before 1.0. `workspace.blood` pins version 0.0.23.
+
+## License
+
+Bloodmark has the [MIT License](LICENSE).

@@ -11,12 +11,12 @@ Bloodmark is a native macOS editor for Obsidian and GitHub Flavored Markdown not
 
 `bm.app` depends on the other three packages. Those three do not depend on each other.
 
-## Rules for parallel work
+## Rules for changes
 
-- Change only the files in the folder of your package.
-- Keep the public signatures in this document. If you must change one, change `app/` and this document in the same commit, and tell the coordinator.
-- `package.lock` and `workspace.blood` are shared. Do not add a dependency without a message to the coordinator.
-- Put new tests in new `*_tests.blood` files in your folder.
+- Keep a change in the folder of one package when you can.
+- Keep the public signatures in this document. If you must change one, change `app/` and this document in the same commit.
+- All packages share `package.lock` and `workspace.blood`. Open an issue before you add a dependency.
+- Put new tests in a `*_tests.blood` file in the folder of the package.
 
 Run this gate before you commit:
 
