@@ -33,6 +33,10 @@ pub fn is_disabled_control(s: Shell, id: ui.Id) -> bool {
 priv fn modal_cursor(s: Shell, hid: ui.Id) -> ui.PointerCursor {
     if hid.is_none() { return .Default }
     let root = ui.key("root")
+    if s.menu is .Some(_) {
+        for i in 0..MENU_ITEMS { if hid == menu_item_id(i) { return .Pointer } }
+        return .Default
+    }
     if s.closing {
         let a = root.child("closing").child("card").child("actions")
         return if hid == a.child("discard") || hid == a.child("cancel") || hid == a.child("save") { .Pointer } else { .Default }
@@ -61,8 +65,8 @@ pub fn desired_cursor(s: Shell, w: ui.Scene<Msg>) -> ui.PointerCursor {
     if s.wants_resize_cursor() { return .ResizeEW }
     if hid.is_none() { return .Default }
     if (s.mode is .Split && hid == split_divider_id()) || (s.sidebar && hid == sidebar_divider_id()) { return .ResizeEW }
-    if hid == editor_id() { return if !(s.mode is .Preview) && s.editor_text_hovered { .Text } else { .Default } }
-    if hid == new_field_id() || hid == find_field_id() { return .Text }
+    if hid == editor_id() { return if !(s.mode is .Preview) && s.can_edit() && s.editor_text_hovered { .Text } else { .Default } }
+    if hid == new_field_id() || hid == rename_field_id() || hid == find_field_id() { return .Text }
     if is_disabled_control(s, hid) { return .Default }
     .Pointer
 }
@@ -124,15 +128,18 @@ pub fn draw(s: Shell, mut v: ui.View<Msg>) {
                 v.col("main", ui.Box { w: .Fixed(main_w), h: .Fill }) { mut v =>
                     if banner > 0.0 { draw_banner(s, mut v, k, banner) }
                     v.row("panes", ui.Box { h: .Fixed(pane_h) }) { mut v =>
-                        let (ed_w, pr_w) = if s.mode is .Split { split_widths(s, main_w) } else { (main_w, main_w) }
+                        let list_w = outline_width(s, main_w)
+                        let panes_w = main_w - list_w
+                        let (ed_w, pr_w) = if s.mode is .Split { split_widths(s, panes_w) } else { (panes_w, panes_w) }
                         if !(s.mode is .Preview) {
                             v.col("source", ui.Box { w: .Fixed(ed_w), h: .Fixed(pane_h) }) { mut v =>
                                 if s.find is .Some(f) { draw_find_bar(s, mut v, f, k, ed_w) }
                                 draw_editor(s, mut v, k, ed_w, pane_h - find_height(s))
                             }
                         }
-                        if s.mode is .Split { draw_split_divider(s, mut v, k, panes_x, main_w, pane_h) }
+                        if s.mode is .Split { draw_split_divider(s, mut v, k, panes_x, panes_w, pane_h) }
                         if !(s.mode is .Edit) { draw_preview(s, mut v, k, pr_w) }
+                        if list_w > 0.0 { draw_outline(s, mut v, k, list_w, pane_h) }
                     }
                     draw_status(s, mut v, k, st_h)
                 }
@@ -140,6 +147,7 @@ pub fn draw(s: Shell, mut v: ui.View<Msg>) {
         }
         if s.switcher is .Some(w) { draw_switcher(s, mut v, w, k, width, height) }
         if s.open_dir is .Some(path) { draw_open_dir_dialog(s, mut v, path, k, width, height) }
+        if s.menu is .Some(m) { draw_menu(s, mut v, m, k, width, height) }
         if s.closing { draw_close_dialog(s, mut v, k, width, height) }
     }
 }
@@ -232,6 +240,7 @@ priv fn shortcuts(s: Shell, mut v: ui.View<Msg>) {
     v.key(.Char { ch: '3' }, CMD, .SetMode(.Preview))
     v.key(.Char { ch: 'e' }, CMD, .CycleMode)
     v.key(.Char { ch: 'b' }, CMD, .ToggleSidebar)
+    v.key(.Char { ch: 'l' }, CMD_SHIFT, .ToggleOutline)
     v.key(.Char { ch: 'o' }, CMD, .OpenSwitcher)
     v.key(.Char { ch: 'o' }, CMD_SHIFT, .OpenDirDialog)
     v.key(.Char { ch: 's' }, CMD, .Save)
@@ -299,6 +308,7 @@ priv fn draw_toolbar(s: Shell, mut v: ui.View<Msg>, k: Look, win_w: f32, tb_h: f
             mode_button(mut v, k, us, s.mode, .Split, "split", "Split")
             mode_button(mut v, k, us, s.mode, .Preview, "preview", "Preview")
         }
+        icon_button(mut v, k, us, "outline", "list.bullet.indent", "Outline (Command Shift L)", s.outline, .ToggleOutline)
         icon_button(mut v, k, us, "theme", if s.dark { "sun.max" } else { "moon" }, if s.dark { "Light theme" } else { "Dark theme" }, false, .ToggleTheme)
     }
     v.rect("edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(k.border) }) })
@@ -357,10 +367,18 @@ priv fn is_hidden(closed: Vec<str>, rel: str) -> bool {
 
 priv fn draw_entry(s: Shell, mut v: ui.View<Msg>, k: Look, us: f32, ix: u64, e: bm.vault.VaultEntry) {
     let active = !e.is_dir && e.rel == s.note.rel
+    if s.renaming is .Some(r) && r.rel == e.rel {
+        draw_rename_field(mut v, k, us, r, (if e.is_dir { 10.0 } else { 18.0 }) * us + e.depth.to_f32() * 14.0 * us)
+        return
+    }
+    // The outline shows which row the open menu changes.
+    let picked = s.menu is .Some(m) && m.rel == e.rel
+    let ring: Option<ui.Color> = if picked { .Some(k.accent) } else { .None }
+    let ring_w: f32 = if picked { 1.0 } else { 0.0 }
     if e.is_dir {
         let closed = s.closed_folders.contains(e.rel)
         let indent = 6.0 * us + e.depth.to_f32() * 14.0 * us
-        let row_style = v.style(ui.Style { bg: .Some(k.panel), radius: 5.0 * us, clip_children: true })
+        let row_style = v.style(ui.Style { bg: .Some(k.panel), radius: 5.0 * us, border: ring, border_w: ring_w, clip_children: true })
         v.row_ix(ix, ui.Box { h: .Fixed(26.0 * us), gap: 2.0 * us, align: .Center, pad: ui.Insets { left: indent, right: 4.0 * us }, style: row_style }) { mut v =>
             let open_style = v.style(ui.Style { bg: .Some(k.panel), hover_bg: .Some(k.hover_on(k.panel)), pressed_bg: .Some(k.press_on(k.panel)), radius: 5.0 * us, clip_children: true })
             v.row("open", ui.Box { h: .Fill, gap: 5.0 * us, align: .Center, pad: ui.Insets.xy(4.0 * us, 0.0), style: open_style }) { mut v =>
@@ -381,7 +399,7 @@ priv fn draw_entry(s: Shell, mut v: ui.View<Msg>, k: Look, us: f32, ix: u64, e: 
         let bg = if active { wash(k.panel, k.accent, 0.20) } else { k.panel }
         let hover_bg = if active { wash(k.panel, k.accent, 0.28) } else { k.hover_on(k.panel) }
         let pressed_bg = if active { wash(k.panel, k.accent, 0.34) } else { k.press_on(k.panel) }
-        let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover_bg), pressed_bg: .Some(pressed_bg), radius: 5.0 * us, clip_children: true })
+        let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover_bg), pressed_bg: .Some(pressed_bg), radius: 5.0 * us, border: ring, border_w: ring_w, clip_children: true })
         let indent = 18.0 * us + e.depth.to_f32() * 14.0 * us
         v.row_ix(ix, ui.Box { h: .Fixed(26.0 * us), gap: 6.0 * us, align: .Center, pad: ui.Insets { left: indent, right: 6.0 * us }, style }) { mut v =>
             v.on_click(.Open(e.rel.clone()))
@@ -528,6 +546,7 @@ pub fn hover_hint(s: Shell, hovered: ui.Id) -> str {
     if hovered == tb.child("open_dir") { return "Open folder (⇧⌘O)" }
     if hovered == tb.child("new_note") { return "New note (⌘N)" }
     if hovered == tb.child("new_folder") { return "New folder (⇧⌘N)" }
+    if hovered == tb.child("outline") { return if s.outline { "Hide outline (⇧⌘L)" } else { "Show outline (⇧⌘L)" } }
     let modes = tb.child("modes")
     if hovered == modes.child("edit") { return "Edit mode (⌘1)" }
     if hovered == modes.child("split") { return "Split mode (⌘2)" }
@@ -551,7 +570,8 @@ pub fn hover_hint(s: Shell, hovered: ui.Id) -> str {
     if hovered == uc.child("minus") { return if s.ui_scale_pct > MIN_UI_SCALE_PCT { "Decrease UI scale (⌥⌘-)" } else { "" } }
     if hovered == uc.child("value") { return "Reset UI scale (⌥⌘0)" }
     if hovered == uc.child("plus") { return if s.ui_scale_pct < MAX_UI_SCALE_PCT { "Increase UI scale (⌥⌘+)" } else { "" } }
-    ""
+    if hovered == rename_field_id() { return "Save the name (⏎) · Cancel (esc)" }
+    outline_hint(s, hovered)
 }
 
 priv fn draw_status(s: Shell, mut v: ui.View<Msg>, k: Look, status_h: f32) {

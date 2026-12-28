@@ -13,14 +13,16 @@ pub struct Options {
     pub ui_scale_pct: Option<u64> = .None
     pub split_ratio: Option<f32> = .None
     pub sidebar_w: Option<f32> = .None
+    pub outline: Option<bool> = .None
     /// Opens Find with this query.
     pub find: Option<str> = .None
     pub headless: bool = false
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, OpenDocs, std.sys.Host } {
+    provide { ui.WindowHost, OpenDocs, ContextClicks, NativeFiles, std.sys.Host } {
         OpenDocs.listen()
+        ContextClicks.listen()
         let opts = parse_args(std.os.args())
         // A render to a file must not depend on the user, and must not change the settings.
         let keep = !opts.headless
@@ -47,10 +49,20 @@ pub fn main() -> u8 {
             }
             if r.find_slot(ui.app.MAIN) is .Some(ix) {
                 let again = false
+                let clicked: Option<Msg> = .None
                 if r.take_slot(ix) is .Some(slot) {
+                    if take_context_click() is .Some(at) { clicked = context_click(slot.session.scene, s, at.0, at.1) }
                     let _ = slot.sh.set_cursor(desired_cursor(s, slot.session.scene))
                     again = settle(mut slot.session.scene, mut s)
                     r.restore_slot(ix, move slot)
+                }
+                if move clicked is .Some(msg) {
+                    let now = r.window_handle(ui.app.MAIN)
+                    let _ = r.send(mut s, ui.app.MAIN, move msg) { mut s, move msg, mut cmds =>
+                        provide { Desk.Live(now, keep) } { on(mut s, move msg, mut cmds) }
+                    }
+                    r.invalidate(ui.app.MAIN)
+                    again = true
                 }
                 if again { r.wake_now() }
             }
@@ -69,6 +81,7 @@ pub fn launch(opts: Options, saved: Prefs) -> Shell needs { std.sys.Fs } {
     s.split_ratio = opts.split_ratio ?? saved.split_ratio ?? DEFAULT_SPLIT_RATIO
     s.sidebar_w = opts.sidebar_w ?? saved.sidebar_w ?? DEFAULT_SIDEBAR_W
     s.sidebar = saved.sidebar ?? true
+    s.outline = opts.outline ?? saved.outline ?? false
     // Only a later change goes to the file, so a flag stays a setting of this launch.
     s.prefs_saved = Prefs { vault: saved.vault.clone(), note: saved.note.clone(), ..s.prefs() }
     s.prefs_seen = s.prefs_saved.clone()
@@ -139,6 +152,10 @@ pub fn parse_args(args: Vec<str>) -> Options {
             }
             "--split" => {
                 if (try std.num.parse_u64(next)).ok() is .Some(n) { out.split_ratio = .Some(clamp_ratio(n.to_f32() / 100.0)) }
+                i += 1
+            }
+            "--outline" => {
+                out.outline = .Some(next != "hide")
                 i += 1
             }
             "--sidebar-width" => {

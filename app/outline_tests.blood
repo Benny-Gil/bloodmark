@@ -1,0 +1,126 @@
+/// The outline panel: its rows, the current section and its setting.
+namespace bm.app
+
+priv fn part_note() -> str {
+    let out = ""
+    for i in 0..12 {
+        out.push(if i % 3 == 0 { "# Part $i\n\n" } else { "## Part $i\n\n" })
+        for _ in 0..8 { out.push("some words\n\n") }
+    }
+    out
+}
+
+priv fn outline_rig(text: str) -> Rig needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = open_rig(text)?
+    r.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true })
+    r
+}
+
+test "the outline shows the headings with an indent, and the toolbar hides it" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("## Top\n\n### Sub *one*\n\n> # In quote\n")?
+        assert !r.s.outline && !r.shows(outline_id())
+        assert r.click(bar().child("outline")) && r.s.outline
+        assert r.s.doc.toc.len() == 3
+        assert r.w.rect_of(outline_row_id(0).child("text")) is .Some(a) && r.w.rect_of(outline_row_id(1).child("text")) is .Some(b)
+            && r.w.rect_of(outline_row_id(2).child("text")) is .Some(c) && a.x < b.x && c.x < a.x
+        let .Some(row) = r.w.rect_of(outline_row_id(1)) else { assert false; return }
+        r.input(.Move { x: row.x + 4.0, y: row.y + 4.0 })
+        assert desired_cursor(r.s, r.w) is .Pointer && hover_hint(r.s, r.w.hovered()) == "Sub one"
+        assert r.click(bar().child("outline")) && !r.shows(outline_id())
+    }
+}
+
+test "the outline has an empty state" {
+    provide { std.sys.MemFs } {
+        let r = outline_rig("plain")?
+        assert r.shows(outline_id().child("list").child("none")) && !r.shows(outline_row_id(0)) && r.s.section is .None
+        r.focus_editor()
+        r.type_text("\n\n# Now")
+        assert r.shows(outline_row_id(0)) && !r.shows(outline_id().child("list").child("none"))
+    }
+}
+
+test "a click moves both panes and marks the section in each mode" {
+    provide { std.sys.MemFs } {
+        let r = outline_rig(part_note())?
+        for mode in [Mode.Split, Mode.Edit, Mode.Preview] {
+            send(mut r, .SetMode(mode))
+            // The last heading cannot reach the top, and the mark still stays on it.
+            for ix in [4u64, 11, 10, 1] {
+                assert r.click(outline_row_id(ix)) && r.s.section == .Some(ix)
+                let at = r.s.doc.toc[ix].span.start
+                assert r.s.note.editor.sel.caret == at
+                if !(mode is .Preview) {
+                    let y = r.s.note.editor.row_of(at).to_f32() * r.s.editor_line_h() - r.s.note.editor.scroll
+                    assert y >= -1.0 && y < H
+                }
+                if !(mode is .Edit) {
+                    let .Some(b) = r.w.rect_of(block(r.s, r.s.block_at(at))) else { assert false; return }
+                    let .Some(p) = r.w.rect_of(preview_id(r.s)) else { assert false; return }
+                    assert b.y >= p.y - 1.0 && b.y < p.y + p.h
+                }
+            }
+        }
+    }
+}
+
+test "a scroll of either pane moves the mark through every section" {
+    provide { std.sys.MemFs } {
+        let r = outline_rig(part_note())?
+        for (mode, target) in [(Mode.Edit, editor_id()), (Mode.Split, editor_id()), (Mode.Preview, preview_id(r.s))] {
+            send(mut r, .SetMode(mode))
+            assert r.click(outline_row_id(0))
+            let .Some(p) = r.w.rect_of(target) else { assert false; return }
+            let seen: Vec<u64> = [0]
+            for _ in 0..200 {
+                r.input(.Wheel { x: p.x + 80.0, y: p.y + 100.0, dy: 60.0, precise: true })
+                let ix = r.s.section ?? 99
+                if seen[seen.len() - 1] != ix { seen.push(ix) }
+            }
+            assert seen == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        }
+    }
+}
+
+test "section_at gives the first heading at the top and the last one at the end" {
+    let tops: Vec<f32> = [40.0, 500.0, 900.0, 950.0]
+    assert section_at(tops, 0.0, 600.0, 400.0) == 0 && section_at(tops, 600.0, 600.0, 400.0) == 3
+    assert section_at(tops, 0.0, 0.0, 1000.0) == 0
+}
+
+test "the panes stay usable next to the outline in a narrow window" {
+    provide { std.sys.MemFs } {
+        let r = outline_rig(part_note())?
+        for (width, scale) in [(820.0f32, 100u64), (820.0f32, 150u64), (1280.0f32, 80u64)] {
+            r.s.viewport_w = width
+            r.s.ui_scale_pct = scale
+            let main_w = width - sidebar_width(r.s, width) - SIDEBAR_DIVIDER_W
+            let list_w = outline_width(r.s, main_w)
+            assert list_w >= 96.0 && list_w <= main_w * 0.3 + 0.1
+            let (left, right) = split_widths(r.s, main_w - list_w)
+            assert left > 100.0 && right > 100.0
+        }
+        // A drag of the split divider uses the width without the panel.
+        r.s.ui_scale_pct = 100
+        r.frame()
+        let .Some(d) = r.w.rect_of(split_divider_id()) else { assert false; return }
+        r.input(.Move { x: d.x + 3.0, y: 400.0 })
+        r.input(.Down { x: d.x + 3.0, y: 400.0 })
+        r.input(.Move { x: d.x + 43.0, y: 400.0 })
+        r.input(.Up { x: d.x + 43.0, y: 400.0 })
+        assert r.w.rect_of(split_divider_id()) is .Some(e) && e.x - d.x > 38.0 && e.x - d.x < 42.0
+    }
+}
+
+test "the outline setting stays between launches" {
+    provide { std.sys.MemFs } {
+        let r = outline_rig("# A")?
+        r.advance_ms(1000)
+        let text = std.sys.Fs.read_text("/prefs.txt")?
+        assert text.contains("outline=open\n") && launch(Options {}, Prefs.parse(text)).outline
+        assert !launch(Options { outline: .Some(false) }, Prefs.parse(text)).outline
+        assert !launch(Options {}, Prefs.parse("outline=maybe\n")).outline
+        assert parse_args(["--outline", "show"]).outline == .Some(true)
+    }
+}

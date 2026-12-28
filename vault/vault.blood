@@ -170,7 +170,7 @@ priv fn compare_rows(a: SortRow, b: SortRow) -> Ordering {
     a.keys.len().cmp(b.keys.len())
 }
 
-priv fn Vault.from_entries(root: str, move entries: Vec<VaultEntry>) -> Vault {
+fn Vault.from_entries(root: str, move entries: Vec<VaultEntry>) -> Vault {
     let index: Map<str, Vec<u64>> = Map.new()
     for i in 0..entries.len() {
         if entries[i].is_dir { continue }

@@ -1,0 +1,94 @@
+/// Finds the target of each wikilink and embed in the source, so that a rename can change it.
+/// `Inline.span` is not enough: a table with two equal cells gives both the same span, and a
+/// callout title keeps no links.
+namespace bm.doc
+
+@derive(Eq, Show)
+pub struct LinkSpot {
+    /// The path part of `[[path#heading|alias]]`, without the spaces around it.
+    pub span: Span
+    pub target: str
+}
+
+/// Returns the links in source order, with the properties included. Code, formulas and
+/// comments hold no links. A link into the same note, such as `[[#heading]]`, has no target.
+pub fn link_spots(src: str) -> Vec<LinkSpot> {
+    let out: Vec<LinkSpot> = []
+    if !src.contains("[[") { return out }
+    let doc = parse(src)
+    let origin: u64 = 0
+    if doc.frontmatter is .Some(fm) {
+        origin = body_start(src, fm)
+        spots_in(src, fm.span.start, fm.span.end, true, mut out)
+    }
+    spots_in_blocks(blank_comments(src, origin), doc.blocks, mut out)
+    out.sort_by { a, b => a.span.start.cmp(b.span.start) }
+    let unique: Vec<LinkSpot> = []
+    for spot in out {
+        if unique.is_empty() || unique[unique.len() - 1].span != spot.span { unique.push(spot.clone()) }
+    }
+    unique
+}
+
+priv fn spots_in_blocks(src: str, blocks: Vec<Block>, mut out: Vec<LinkSpot>) {
+    for b in blocks {
+        match b.kind {
+            .Heading { .. } | .Paragraph(_) | .EmbedBlock(_) => spots_in(src, b.span.start, b.span.end, false, mut out)
+            .Table(_) => spots_in(src, b.span.start, b.span.end, true, mut out)
+            .Quote(body) => spots_in_blocks(src, body, mut out)
+            .Callout(c) => {
+                spots_in(src, b.span.start, line_end(src, b.span.start), true, mut out)
+                spots_in_blocks(src, c.body, mut out)
+            }
+            .List(list) => for item in list.items { spots_in_blocks(src, item.blocks, mut out) }
+            .CodeBlock { .. } | .MermaidBlock(_) | .MathBlock(_) | .Rule => {}
+        }
+    }
+}
+
+/// With `by_line`, a code span cannot continue on the next line.
+priv fn spots_in(src: str, from: u64, to: u64, by_line: bool, mut out: Vec<LinkSpot>) {
+    let end = if to > src.len() { src.len() } else { to }
+    let at = from
+    while at < end {
+        let b = src.byte(at)
+        let stop = line_end(src, at)
+        let line = if stop < end { stop } else { end }
+        if b == '\\' {
+            at += 2
+            continue
+        }
+        if b == '`' {
+            if read_code(src, at, if by_line { line } else { end }) is .Some(code) {
+                at = code.next
+            } else {
+                while at < end && src.byte(at) == '`' { at += 1 }
+            }
+            continue
+        }
+        if b == '$' && read_inline_math(src, at, line) is .Some(math) {
+            at = math.next
+            continue
+        }
+        if b == '[' && at + 1 < line && src.byte(at + 1) == '[' {
+            if find_pair(src, at + 2, line, ']') is .Some(close) {
+                if read_spot(src, at + 2, close) is .Some(spot) { out.push(spot) }
+                at = close + 2
+                continue
+            }
+        }
+        at += 1
+    }
+}
+
+priv fn read_spot(src: str, from: u64, close: u64) -> Option<LinkSpot> {
+    let end = from
+    while end < close && src.byte(end) != '#' && src.byte(end) != '|' { end += 1 }
+    // A table cell writes the bar as `\|`.
+    if end < close && src.byte(end) == '|' && end > from && src.byte(end - 1) == '\\' { end -= 1 }
+    let start = from
+    while start < end && is_space(src.byte(start)) { start += 1 }
+    while end > start && is_space(src.byte(end - 1)) { end -= 1 }
+    if start == end { return .None }
+    .Some(LinkSpot { span: Span { start, end }, target: src[start..end].clone() })
+}

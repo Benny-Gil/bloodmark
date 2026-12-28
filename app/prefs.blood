@@ -13,6 +13,7 @@ pub struct Prefs {
     pub mode: Option<Mode> = .None
     pub sidebar: Option<bool> = .None
     pub sidebar_w: Option<f32> = .None
+    pub outline: Option<bool> = .None
     pub split_ratio: Option<f32> = .None
     /// An absolute path.
     pub vault: Option<str> = .None
@@ -40,6 +41,7 @@ pub fn Prefs.parse(text: str) -> Prefs {
             "ui_scale_pct" => p.ui_scale_pct = parse_whole(value).map({ move n => clamp_ui_scale(n) })
             "mode" => p.mode = match value { "edit" => .Some(.Edit), "split" => .Some(.Split), "preview" => .Some(.Preview), _ => .None }
             "sidebar" => p.sidebar = match value { "open" => .Some(true), "closed" => .Some(false), _ => .None }
+            "outline" => p.outline = match value { "open" => .Some(true), "closed" => .Some(false), _ => .None }
             "sidebar_w" => p.sidebar_w = parse_real(value).map({ move n => clamp_sidebar_base(n) })
             "split_ratio" => p.split_ratio = parse_real(value).map({ move n => clamp_ratio(n) })
             "last_vault" => p.vault = if value.starts_with("/") { .Some(value) } else { .None }
@@ -57,6 +59,7 @@ pub fn Prefs.to_text(p: Prefs) -> str {
     if p.ui_scale_pct is .Some(n) { put_line(mut out, "ui_scale_pct", "$n") }
     if p.mode is .Some(m) { put_line(mut out, "mode", match m { .Edit => "edit", .Split => "split", .Preview => "preview" }) }
     if p.sidebar is .Some(on) { put_line(mut out, "sidebar", if on { "open" } else { "closed" }) }
+    if p.outline is .Some(on) { put_line(mut out, "outline", if on { "open" } else { "closed" }) }
     if p.sidebar_w is .Some(w) { put_line(mut out, "sidebar_w", "$w") }
     if p.split_ratio is .Some(r) { put_line(mut out, "split_ratio", "$r") }
     if p.vault is .Some(path) { put_line(mut out, "last_vault", path) }
@@ -85,6 +88,7 @@ pub fn Prefs.merge(mut p: Prefs, old: Prefs, new: Prefs) {
     if new.ui_scale_pct != old.ui_scale_pct { p.ui_scale_pct = new.ui_scale_pct }
     if new.mode != old.mode { p.mode = new.mode }
     if new.sidebar != old.sidebar { p.sidebar = new.sidebar }
+    if new.outline != old.outline { p.outline = new.outline }
     if new.sidebar_w != old.sidebar_w { p.sidebar_w = new.sidebar_w }
     if new.split_ratio != old.split_ratio { p.split_ratio = new.split_ratio }
     // A note path has no meaning without its folder.
@@ -103,6 +107,7 @@ pub fn Shell.prefs(s: Shell) -> Prefs {
         ui_scale_pct: .Some(s.ui_scale_pct)
         mode: .Some(s.mode)
         sidebar: .Some(s.sidebar)
+        outline: .Some(s.outline)
         sidebar_w: .Some(s.sidebar_w)
         split_ratio: .Some(s.split_ratio)
         vault: if open { .Some(s.vault.root.clone()) } else { s.prefs_saved.vault.clone() }

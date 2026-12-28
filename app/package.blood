@@ -2,10 +2,10 @@ Package {
     name: "bm.app"
     entry: "bm.app.main"
     ffi: Ffi {
-        symbols: ["bm_open_listen", "bm_open_take"]
-        macos: Link { c_sources: ["native/open_documents.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "Carbon"] }
-        linux: Link { c_sources: ["native/open_documents_stub.c"] }
-        windows: Link { c_sources: ["native/open_documents_stub.c"] }
+        symbols: ["bm_open_listen", "bm_open_take", "bm_click_listen", "bm_click_take", "bm_file_rename", "bm_file_trash"]
+        macos: Link { c_sources: ["native/open_documents.m", "native/context_click.m", "native/files.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "Carbon"] }
+        linux: Link { c_sources: ["native/desktop_stub.c"] }
+        windows: Link { c_sources: ["native/desktop_stub.c"] }
     }
     deps: [
         Dep { name: "bm.diagram", caps: [] }

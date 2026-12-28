@@ -1,0 +1,400 @@
+/// The file actions of the sidebar: the context menu, rename with its link updates, the Trash
+/// and Finder.
+namespace bm.app
+
+priv const MENU_W: f32 = 176.0
+priv const MENU_ROW_H: f32 = 28.0
+priv const MENU_PAD: f32 = 5.0
+priv const MENU_ITEMS: u64 = 3
+
+/// The context menu of a sidebar row. `x` and `y` are the place of the click in the window.
+pub struct RowMenu {
+    pub rel: str
+    pub is_dir: bool
+    pub x: f32
+    pub y: f32
+    /// The item that has the keyboard focus.
+    pub at: u64 = 0
+}
+
+/// The name field in a sidebar row.
+pub struct Renaming {
+    pub rel: str
+    pub is_dir: bool
+    pub name: str
+}
+
+/// A note text after its links follow a move.
+priv struct Relinked {
+    rel: str
+    old: str
+    text: str
+    /// Changes in source order, as positions in `old`.
+    edits: Vec<LinkEdit> = []
+    /// Links that now open the moved note instead of another one.
+    hidden: u64 = 0
+}
+
+priv struct LinkEdit {
+    span: bm.doc.Span
+    target: str
+}
+
+pub fn sidebar_tree_id() -> ui.Id { ui.key("root").child("body").child("lower").child("sidebar").child("tree") }
+/// The key does not contain the row number, so a rescan does not take the focus away.
+pub fn rename_field_id() -> ui.Id { sidebar_tree_id().child("renaming").child("name") }
+pub fn menu_item_id(ix: u64) -> ui.Id { ui.key("root").child("menu").child("place").child("card").index(ix) }
+
+/// The message for a right click at a place in the window. `ui` reports no right click, so
+/// this looks up the row in the last frame.
+pub fn context_click(w: ui.Scene<Msg>, s: Shell, x: f32, y: f32) -> Option<Msg> {
+    if s.switcher is .Some(_) || s.open_dir is .Some(_) || s.closing { return .None }
+    let miss: Option<Msg> = if s.menu is .Some(_) { .Some(.CloseMenu) } else { .None }
+    let tree = sidebar_tree_id()
+    let .Some(area) = w.rect_of(tree) else { return miss }
+    if !s.sidebar || !contains(area, x, y) { return miss }
+    for i in 0..w.slab.v.decl.len() {
+        if i >= w.slab.shown.presented.len() { break }
+        if !contains(w.slab.shown.presented[i], x, y) { continue }
+        let id = w.slab.v.decl.id[i]
+        for ix in 0..s.vault.entries.len() {
+            if id == tree.index(ix) { return .Some(.OpenMenu { rel: s.vault.entries[ix].rel.clone(), x, y }) }
+        }
+    }
+    miss
+}
+
+priv fn contains(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+priv fn Shell.entry(s: Shell, rel: str) -> Option<bm.vault.VaultEntry> {
+    let ix = s.vault.entries.find_index({ e => e.rel == rel })?
+    .Some(s.vault.entries[ix].clone())
+}
+
+fn Shell.open_menu(mut s: Shell, rel: str, x: f32, y: f32, mut cmds: ui.Cmds<Msg>) {
+    let .Some(e) = s.entry(rel) else { return }
+    s.clear_resizing()
+    s.renaming = .None
+    s.menu = .Some(RowMenu { rel: e.rel.clone(), is_dir: e.is_dir, x, y })
+    cmds.focus(menu_item_id(0))
+}
+
+fn Shell.move_in_menu(mut s: Shell, down: bool, mut cmds: ui.Cmds<Msg>) {
+    let .Some(m) = std.mem.replace(mut s.menu, .None) else { return }
+    m.at = if down { (m.at + 1) % MENU_ITEMS } else { (m.at + MENU_ITEMS - 1) % MENU_ITEMS }
+    cmds.focus(menu_item_id(m.at))
+    s.menu = .Some(move m)
+}
+
+fn Shell.start_rename(mut s: Shell, rel: str, mut cmds: ui.Cmds<Msg>) {
+    s.menu = .None
+    let .Some(e) = s.entry(rel) else {
+        s.status = "Bloodmark cannot find $rel."
+        return
+    }
+    s.naming = .None
+    s.naming_folder = false
+    s.status = ""
+    s.renaming = .Some(Renaming { rel: e.rel.clone(), is_dir: e.is_dir, name: e.name.clone() })
+    s.select_name = true
+    // The focus arrives after this turn, so `settle` needs one more.
+    s.relaid = true
+    cmds.focus(rename_field_id())
+}
+
+/// The full path for the desktop. The last part stays a link when it is one, because the
+/// action applies to the item in the sidebar.
+priv fn Shell.desk_path(s: Shell, rel: str) -> str needs { std.sys.Fs } {
+    let root: Option<str> = try std.sys.Fs.resolve(s.vault.root)
+    std.path.join(root ?? s.vault.root.clone(), rel)
+}
+
+/// Renames the item and changes the links that point to it. Returns false when the field must
+/// stay open. All checks come before the first change on the disk.
+fn Shell.commit_rename(mut s: Shell, mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, Desk } {
+    let .Some(r) = s.renaming else { return true }
+    let (rel, typed, is_dir) = (r.rel.clone(), r.name.clone(), r.is_dir)
+    let .Some(entry) = s.entry(rel) else {
+        s.renaming = .None
+        s.status = "Bloodmark cannot find $rel."
+        return true
+    }
+    let planned: Option<bm.vault.Move> = try {
+        Option.Some(bm.vault.plan_move(s.vault, rel, typed)?)
+    } catch {
+        bm.vault.BadNotePath { reason, .. } => {
+            s.status = "Bloodmark cannot use this name: $reason."
+            .None
+        }
+    }
+    let .Some(m) = planned else { return false }
+    if m.from == m.to {
+        s.renaming = .None
+        return true
+    }
+    // The links in the editor and on the disk must change together.
+    if s.note.dirty && s.can_autosave() { let _ = s.autosave_now() } else { let _ = s.sync_note() }
+    s.flush_parked()
+
+    let after = s.vault.moved(m)
+    let plans: Vec<Relinked> = []
+    let missed: Vec<str> = []
+    let hidden: u64 = 0
+    for e in s.vault.entries {
+        if !e.is_note() { continue }
+        let loaded: Option<str> = try bm.vault.load_note(s.path_of(e.rel))
+        let .Some(text) = loaded else {
+            // The removed open note has no file, but its text is in the editor.
+            if e.rel != s.note.rel { missed.push(e.rel.clone()) }
+            continue
+        }
+        let .Some(plan) = relink(s.vault, after, m, e.rel, text) else { return s.refuse_link_name(e.rel) }
+        hidden += plan.hidden
+        if !plan.edits.is_empty() { plans.push(move plan) }
+    }
+    let .Some(own) = relink(s.vault, after, m, s.note.rel, s.note.editor.text().to_owned()) else { return s.refuse_link_name(s.note.rel.clone()) }
+    let kept: Vec<Relinked> = []
+    for n in s.parked {
+        let .Some(plan) = relink(s.vault, after, m, n.rel, n.editor.text().to_owned()) else { return s.refuse_link_name(n.rel.clone()) }
+        kept.push(move plan)
+    }
+
+    match Desk.rename_file(s.desk_path(m.from), s.desk_path(m.to)) {
+        .Done => {}
+        .Exists => {
+            s.status = "Bloodmark cannot use this name: the name exists already."
+            return false
+        }
+        .Failed(why) => {
+            s.status = "Bloodmark cannot rename ${entry.name}: $why."
+            return false
+        }
+    }
+    s.renaming = .None
+
+    let written: Vec<Relinked> = []
+    for plan in move plans {
+        let path = s.path_of(m.apply(plan.rel))
+        let now: Option<str> = try bm.vault.load_note(path)
+        // Another program can write between the plan and this step.
+        if !(now is .Some(t) && t == plan.old) || (try bm.vault.save_note(path, plan.text)).is_err() {
+            missed.push(m.apply(plan.rel))
+            continue
+        }
+        bm.vault.mark_saved(mut s.poll, path)
+        written.push(move plan)
+    }
+
+    let moved_open = m.holds(s.note.rel)
+    for f in mut s.folds {
+        if f.rel == s.note.rel {
+            f.at = shifted(f.at, own.edits)
+        } else if written.find_index({ p => p.rel == f.rel }) is .Some(ix) {
+            f.at = shifted(f.at, written[ix].edits)
+        }
+        f.rel = m.apply(f.rel)
+    }
+    s.copied_code = .None
+    s.closed_folders = [m.apply(f) for f in s.closed_folders]
+    follow_move(mut s.note, m, own, written)
+    for i in 0..s.parked.len() { follow_move(mut s.parked[i], m, kept[i], written) }
+    if !s.note.rel.is_empty() { s.poll.accept(s.path_of(s.note.rel)) }
+    s.uncollapse_ancestors(m.to, false)
+    if moved_open {
+        s.aligned = .None
+        // The preview of a new path starts at the top.
+        if s.mode is .Preview && s.section is .Some(ix) && ix < s.doc.toc.len() { s.jump = .Some(s.block_at(shifted(s.doc.toc[ix].span.start, own.edits))) }
+    }
+    s.rescan()
+    s.ready.forget_notes()
+    s.reparse()
+    s.schedule_autosave(mut cmds)
+
+    let status = "Renamed ${entry.name} to ${label_of(m.to, is_dir)}."
+    if !missed.is_empty() { status.push(" Bloodmark could not update the links in ${std.text.join(missed, ", ")}.") }
+    if hidden > 0 { status.push(" ${counted(hidden, "link")} to another note with this name now ${if hidden == 1 { "opens" } else { "open" }} this one.") }
+    if !written.is_empty() { status.push(" Updated the links in ${counted(written.len(), "note")}.") }
+    s.status = status
+    true
+}
+
+priv fn Shell.refuse_link_name(mut s: Shell, rel: str) -> bool {
+    s.status = "Bloodmark cannot use this name: the link in $rel cannot contain it."
+    false
+}
+
+priv fn counted(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+
+priv fn label_of(rel: str, is_dir: bool) -> str {
+    if !is_dir { return bm.vault.display_name(rel) }
+    let parts = rel.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Gives a note in memory its new path and links. A conflict with the disk stays a conflict.
+priv fn follow_move(mut n: Note, m: bm.vault.Move, plan: Relinked, written: Vec<Relinked>) {
+    if written.find_index({ p => p.rel == n.rel }) is .Some(ix) {
+        let on_disk: view Relinked = written[ix]
+        if n.saved == on_disk.old { n.saved = on_disk.text.clone() }
+        if n.disk is .Changed(text) && text == on_disk.old { n.disk = .Changed(on_disk.text.clone()) }
+    }
+    if !plan.edits.is_empty() {
+        let sel = n.editor.sel
+        let _ = n.editor.replace_text(plan.text)
+        n.editor.select(shifted(sel.anchor, plan.edits), shifted(sel.caret, plan.edits))
+    }
+    n.rel = m.apply(n.rel)
+    n.check()
+}
+
+/// The place of an old offset in the new text.
+priv fn shifted(at: u64, edits: Vec<LinkEdit>) -> u64 {
+    let out = at
+    for e in edits {
+        if at <= e.span.start { break }
+        // An offset inside a target goes to the end of the new target.
+        let from = if at < e.span.end { at } else { e.span.end }
+        out = out + e.target.len() - (from - e.span.start)
+    }
+    out
+}
+
+/// Returns `.None` when a link in the text cannot hold the new name.
+priv fn relink(before: bm.vault.Vault, after: bm.vault.Vault, m: bm.vault.Move, rel: str, text: str) -> Option<Relinked> {
+    let out = Relinked { rel: rel.clone(), old: text.clone(), text: text.clone() }
+    let spots = bm.doc.link_spots(text)
+    for spot in spots {
+        match bm.vault.retarget(before, after, m, rel, spot.target) {
+            .Keep => {}
+            .Hidden => out.hidden += 1
+            .Impossible => return .None
+            .Change(target) => out.edits.push(LinkEdit { span: spot.span, target: target.clone() })
+        }
+    }
+    if out.edits.is_empty() { return .Some(move out) }
+    out.text = with_edits(text, out.edits)
+    if bm.doc.parse(text).frontmatter is .Some(fm) && fm.error is .None && bm.doc.parse(out.text).frontmatter is .Some(next) && next.error is .Some(_) {
+        // A quote in the new name can end a YAML string. The properties then keep the old link.
+        let end = fm.span.end
+        out.edits.retain { e => e.span.start >= end }
+        out.text = with_edits(text, out.edits)
+    }
+    // A name can contain Markdown, such as a backtick, that changes the text around it.
+    let want: Vec<str> = []
+    for spot in spots {
+        let ix = out.edits.find_index { e => e.span == spot.span }
+        want.push(if ix is .Some(i) { out.edits[i].target.clone() } else { spot.target.clone() })
+    }
+    let got = [spot.target.clone() for spot in bm.doc.link_spots(out.text)]
+    if got == want { .Some(move out) } else { .None }
+}
+
+priv fn with_edits(text: str, edits: Vec<LinkEdit>) -> str {
+    let out = ""
+    let at: u64 = 0
+    for e in edits {
+        out.push(text[at..e.span.start])
+        out.push(e.target)
+        at = e.span.end
+    }
+    out.push(text[at..])
+    out
+}
+
+/// Moves the item to the Trash. Edits that are not on the disk stop the action, because the
+/// Trash cannot give them back.
+fn Shell.trash(mut s: Shell, rel: str) needs { std.sys.Fs, Desk } {
+    s.menu = .None
+    s.renaming = .None
+    let .Some(e) = s.entry(rel) else {
+        s.status = "Bloodmark cannot find $rel."
+        return
+    }
+    let holds_open = bm.vault.is_at_or_below(s.note.rel, rel)
+    if holds_open && s.note.dirty && s.can_autosave() { let _ = s.autosave_now() }
+    s.flush_parked()
+    if (holds_open && s.note.dirty) || s.parked.any({ n => bm.vault.is_at_or_below(n.rel, rel) }) {
+        s.status = "Bloodmark did not move ${e.name}, because it has edits that are not on the disk. Save them first."
+        return
+    }
+    if Desk.trash_file(s.desk_path(rel)) is .Failed(why) {
+        s.status = "Bloodmark cannot move ${e.name} to the Trash: $why"
+        return
+    }
+    s.folds.retain { f => !bm.vault.is_at_or_below(f.rel, rel) }
+    s.closed_folders.retain { f => !bm.vault.is_at_or_below(f, rel) }
+    if holds_open {
+        // A waiting autosave has an old number, so it cannot write the file again.
+        s.edit_seq += 1
+        s.autosave_pending = false
+        s.close_find()
+        s.jump = .None
+        s.jump_tries = 0
+        s.aligned = .None
+        s.copied_code = .None
+        s.note = Note.new("", "")
+    }
+    s.rescan()
+    s.ready.forget_notes()
+    s.reparse()
+    s.status = "Moved ${e.name} to the Trash."
+}
+
+fn Shell.reveal_in_finder(mut s: Shell, rel: str) needs { std.sys.Fs, Desk } {
+    s.menu = .None
+    let path = s.desk_path(rel)
+    let label = if s.entry(rel) is .Some(e) { e.name.clone() } else { rel.clone() }
+    s.status = if (std.sys.Fs.exists(path) ?? false) && Desk.reveal_file(path) { "Selected $label in Finder." } else { "Bloodmark cannot show $label in Finder." }
+}
+
+pub fn draw_menu(s: Shell, mut v: ui.View<Msg>, m: RowMenu, k: Look, width: f32, height: f32) {
+    let us = s.ui_scale()
+    let card_w = MENU_W * us
+    let card_h = (MENU_ROW_H * MENU_ITEMS.to_f32() + 2.0 * MENU_PAD) * us
+    let left = keep_inside(m.x, card_w, width)
+    let top = keep_inside(m.y, card_h, height)
+    v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        v.key(.Down, ui.Mods {}, .MoveInMenu(true))
+        v.key(.Up, ui.Mods {}, .MoveInMenu(false))
+        v.rect("backdrop", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseMenu)
+        v.decorative()
+        v.col("place", ui.Box { pad: ui.Insets { left, top } }) { mut v =>
+            let bg = if k.dark { k.raised } else { k.bg }
+            let card = v.style(ui.Style { bg: .Some(bg), radius: 8.0 * us, border: .Some(k.border), border_w: 1.0, shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.30, overlay: true })
+            v.col("card", ui.Box { w: .Fixed(card_w), pad: ui.Insets.all(MENU_PAD * us), style: card }) { mut v =>
+                menu_item(mut v, k, us, 0, "pencil", "Rename", .StartRename(m.rel.clone()))
+                menu_item(mut v, k, us, 1, "trash", "Move to Trash", .Trash(m.rel.clone()))
+                menu_item(mut v, k, us, 2, "folder", "Reveal in Finder", .Reveal(m.rel.clone()))
+            }
+        }
+    }
+}
+
+priv fn keep_inside(at: f32, size: f32, room: f32) -> f32 {
+    let most = room - size - 6.0
+    if at < most { at } else if most > 0.0 { most } else { 0.0 }
+}
+
+priv fn menu_item(mut v: ui.View<Msg>, k: Look, us: f32, ix: u64, symbol: str, label: str, move msg: Msg) {
+    let bg = if k.dark { k.raised } else { k.bg }
+    let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(wash(bg, k.accent, 0.22)), pressed_bg: .Some(wash(bg, k.accent, 0.32)), radius: 5.0 * us })
+    v.row_ix(ix, ui.Box { h: .Fixed(MENU_ROW_H * us), gap: 8.0 * us, align: .Center, pad: ui.Insets.xy(8.0 * us, 0.0), style }) { mut v =>
+        v.on_click(move msg)
+        v.system_symbol("icon", symbol, 16.0 * us, 12.0 * us, 1, .Color { color: k.muted })
+        v.text("label", label, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(13.0 * us, ui.FACE_REGULAR) }))
+    }
+    v.describe(0, label)
+}
+
+pub fn draw_rename_field(mut v: ui.View<Msg>, k: Look, us: f32, r: Renaming, indent: f32) {
+    v.row("renaming", ui.Box { h: .Fixed(26.0 * us), gap: 5.0 * us, align: .Center, pad: ui.Insets { left: indent, right: 2.0 * us } }) { mut v =>
+        v.system_symbol("icon", if r.is_dir { "folder" } else { "doc.text" }, 14.0 * us, 11.0 * us, 1, .Color { color: k.muted })
+        let font = ui.Font.sized(13.0 * us, ui.FACE_REGULAR)
+        let style = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), border: .Some(k.accent), border_w: 1.0, radius: 4.0 * us, pad: ui.Insets.xy(5.0 * us, 0.0), font })
+        v.field("name", "New name", r.name, ui.FieldSpec { h: .Fixed(24.0 * us), font: .Some(font), style }) { move text => .EditRename(move text) }
+        v.on_key(.Enter, ui.Mods {}, .CommitRename)
+        v.on_key(.Escape, ui.Mods {}, .CancelRename)
+    }
+}

@@ -35,7 +35,9 @@ pub fn draw_preview(s: Shell, mut v: ui.View<Msg>, k: Look, width: f32) {
             v.col("doc", ui.Box { w: .Fixed(width), gap: 14.0 * us, pad: ui.Insets { left: side, right: side, top: 24.0 * us, bottom: 120.0 * us } }) { mut v =>
                 if s.doc.frontmatter is .Some(fm) { draw_properties(s, mut v, p, fm, text_w) }
                 if s.doc.blocks.is_empty() {
-                    let msg = if s.has_vault() && s.note.rel.is_empty() {
+                    let msg = if s.has_vault() && s.note.rel.is_empty() && s.vault.entries.any({ e => e.is_note() }) {
+                        "No note is open. Select one in the sidebar."
+                    } else if s.has_vault() && s.note.rel.is_empty() {
                         "This folder has no notes yet. Use + Note or + Folder to get started."
                     } else {
                         "This note is empty."

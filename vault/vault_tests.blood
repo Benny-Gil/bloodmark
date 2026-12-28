@@ -470,3 +470,77 @@ test "poll_changed detects additions, edits, and removals inside nested folders"
         assert poll_changed(mut state, paths) == [Change { path: "/v/sub/deep", kind: .Modified }]
     }
 }
+
+test "plan_move keeps the folder and the extension" {
+    provide { std.sys.MemFs } {
+        let v = vault_of(["a/One.md", "a/Two.markdown", "b/One.md", "a/sub/x.md"])?
+        assert plan_move(v, "a/One.md", " New name ")? == Move { from: "a/One.md", to: "a/New name.md" }
+        assert plan_move(v, "a/Two.markdown", "Three")?.to == "a/Three.markdown"
+        assert plan_move(v, "a/One.md", "Three.markdown")?.to == "a/Three.markdown"
+        assert plan_move(v, "a/One.md", "ONE")?.to == "a/ONE.md"
+        assert plan_move(v, "a", "c.md")?.to == "c.md"
+        assert plan_move(v, "a/sub", "deep")?.to == "a/deep"
+        let m = Move { from: "a", to: "c" }
+        assert m.apply("a/sub/x.md") == "c/sub/x.md" && m.apply("ab/x.md") == "ab/x.md"
+    }
+}
+
+test "plan_move refuses empty names, path separators, hidden names and names that exist" {
+    provide { std.sys.MemFs } {
+        let v = vault_of(["a/One.md", "a/Two.markdown", "b/One.md", "a/sub/x.md"])?
+        for (rel, typed, why) in [
+            ("a/One.md", "  ", "empty"), ("a/One.md", "x/y", "separator"), ("a/One.md", "x\\y", "separator"),
+            ("a/One.md", "..", "hidden"), ("a/One.md", ".x", "hidden"), ("a/One.md", "a:b", "`:`"), ("a/One.md", "a\nb", "control"),
+            ("a/One.md", "two", "exists"), ("a/One.md", "Two.md", "exists"), ("a", "B", "exists"), ("a", "", "empty"),
+        ] {
+            let got = try plan_move(v, rel, typed)
+            assert got is .Err(e) && e.reason.contains(why)
+        }
+    }
+}
+
+priv fn retarget_in(v: Vault, m: Move, from: str, target: str) -> Retarget { retarget(v, v.moved(m), m, from, target) }
+
+test "retarget keeps the style of the link" {
+    provide { std.sys.MemFs } {
+        let v = vault_of(["home.md", "a/Old.md", "a/n.md", "b/z.md"])?
+        let m = Move { from: "a/Old.md", to: "a/New.md" }
+        assert retarget_in(v, m, "home.md", "Old") == .Change("New")
+        assert retarget_in(v, m, "home.md", "old.md") == .Change("New.md")
+        assert retarget_in(v, m, "home.md", "a/Old") == .Change("a/New")
+        assert retarget_in(v, m, "home.md", "/a/Old") == .Change("/a/New")
+        assert retarget_in(v, m, "a/n.md", "./Old") == .Change("./New")
+        assert retarget_in(v, m, "b/z.md", "../a/Old.md") == .Change("../a/New.md")
+        assert retarget_in(v, m, "home.md", "z") == .Keep
+        assert retarget_in(v, m, "home.md", "missing") == .Keep
+        assert retarget_in(v, Move { from: "a/Old.md", to: "a/OLD.md" }, "home.md", "Old") == .Keep
+        assert retarget_in(v, Move { from: "a/Old.md", to: "a/C# x.md" }, "home.md", "Old") == .Impossible
+    }
+}
+
+test "retarget leaves a link to another note with the same name" {
+    provide { std.sys.MemFs } {
+        let v = vault_of(["a/Note.md", "a/x.md", "b/Note.md", "b/y.md", "b/Plan.md", "Plan.md"])?
+        let m = Move { from: "a/Note.md", to: "a/Done.md" }
+        assert retarget_in(v, m, "a/x.md", "Note") == .Change("Done")
+        assert retarget_in(v, m, "b/y.md", "Note") == .Keep
+        assert retarget_in(v, m, "b/y.md", "b/Note") == .Keep
+        // The nearest `Plan` is a different note, so the link needs a path.
+        assert retarget_in(v, Move { from: "a/Note.md", to: "a/Plan.md" }, "b/y.md", "a/Note") == .Change("a/Plan")
+        assert retarget_in(v, Move { from: "Plan.md", to: "Note.md" }, "b/y.md", "/Plan") == .Change("/Note")
+        assert retarget_in(v, Move { from: "b/Plan.md", to: "b/x.md" }, "b/y.md", "x") == .Hidden
+    }
+}
+
+test "retarget follows the notes and files of a renamed folder" {
+    provide { std.sys.MemFs } {
+        let v = vault_of(["home.md", "a/n.md", "a/pic.png", "a/deep/m.md"])?
+        let m = Move { from: "a", to: "c" }
+        assert retarget_in(v, m, "home.md", "a/n") == .Change("c/n")
+        assert retarget_in(v, m, "home.md", "a/deep/m") == .Change("c/deep/m")
+        assert retarget_in(v, m, "home.md", "a/pic.png") == .Change("c/pic.png")
+        assert retarget_in(v, m, "home.md", "n") == .Keep
+        assert retarget_in(v, m, "a/deep/m.md", "../n") == .Keep
+        assert retarget_in(v, m, "a/n.md", "a/deep/m") == .Change("c/deep/m")
+    }
+}

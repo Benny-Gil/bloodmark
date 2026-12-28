@@ -1,0 +1,103 @@
+/// The rules for a new name of a note or a folder, and the link targets that follow it.
+/// Nothing here writes to the disk.
+namespace bm.vault
+
+/// A note or a folder that gets a new path. The paths below a folder move with it.
+@derive(Eq, Show)
+pub struct Move {
+    pub from: str
+    pub to: str
+}
+
+pub fn Move.apply(m: Move, rel: str) -> str {
+    if rel == m.from { return m.to.clone() }
+    if m.holds(rel) { return "${m.to}${rel[m.from.len()..]}" }
+    rel.clone()
+}
+
+/// True for the moved path and for each path below it.
+pub fn Move.holds(m: Move, rel: str) -> bool { is_at_or_below(rel, m.from) }
+
+pub fn is_at_or_below(rel: str, folder: str) -> bool { rel == folder || rel.starts_with("$folder/") }
+
+/// Checks the name that the user typed for `rel`. A note keeps its extension when the name has
+/// none. The folder does not change, so a path separator is not permitted.
+pub fn plan_move(vault: Vault, rel: str, typed: str) -> Move fails { BadNotePath } {
+    let name = typed.trim()
+    let bad: Option<str> = if name.is_empty() {
+        .Some("the name is empty")
+    } else if name.contains("/") || name.contains("\\") {
+        .Some("the name contains a path separator")
+    } else if bad_path_reason(name) is .Some(_) {
+        .Some(if name.starts_with(".") || name == "node_modules" { "the vault does not list hidden files or `node_modules`" } else { "the name contains `:` or a control character" })
+    } else {
+        .None
+    }
+    if bad is .Some(reason) { fail BadNotePath { path: typed.clone(), reason } }
+    let extension = rel[rel.len() - note_extension_len(rel)..].clone()
+    let is_dir = vault.entries.any { e => e.rel == rel && e.is_dir }
+    let full = if is_dir || is_note_path(name) { name } else { "$name$extension" }
+    let parent = std.path.parent(rel) ?? ""
+    let to = if parent.is_empty() || parent == "." { full } else { "$parent/$full" }
+    // `a.md` and `a.markdown` have the same name in the sidebar and in a link.
+    let taken = vault.entries.any { e =>
+        e.rel != rel && e.is_dir == is_dir && (std.path.parent(e.rel) ?? "") == parent && (is_dir || e.is_note())
+            && (if is_dir { e.rel.lower() == to.lower() } else { without_note_extension(e.rel).lower() == without_note_extension(to).lower() })
+    }
+    if taken { fail BadNotePath { path: typed.clone(), reason: "the name exists already" } }
+    Move { from: rel.clone(), to }
+}
+
+/// The vault after the move, for link resolution. `scan_vault` gives the correct order later.
+pub fn Vault.moved(vault: Vault, m: Move) -> Vault {
+    let entries: Vec<VaultEntry> = []
+    for e in vault.entries {
+        let rel = m.apply(e.rel)
+        let name = if !m.holds(e.rel) { e.name.clone() } else if e.is_dir { last_segment(rel) } else { display_name(rel) }
+        entries.push(VaultEntry { rel, name, is_dir: e.is_dir, depth: e.depth })
+    }
+    Vault.from_entries(vault.root, move entries)
+}
+
+@derive(Eq, Show)
+pub enum Retarget {
+    /// The link is still correct, or it never pointed to a moved file.
+    Keep
+    /// The link names another file, and the new name now hides that file.
+    Hidden
+    Change(str)
+    /// A link cannot hold the new name, for example because of a `#`.
+    Impossible
+}
+
+/// What a link in the note `from_rel` needs after the move. `after` is `before.moved(m)`.
+/// The new target keeps the style of the old one: a plain name, a path, or an extension.
+pub fn retarget(before: Vault, after: Vault, m: Move, from_rel: str, target: str) -> Retarget {
+    let .Some(old) = resolve_wikilink(before, from_rel, target) else { return .Keep }
+    let want = m.apply(old)
+    let from = m.apply(from_rel)
+    if resolve_wikilink(after, from, target) == .Some(want.clone()) { return .Keep }
+    if !m.holds(old) { return .Hidden }
+    let stem = without_note_extension(want)
+    let plain = if is_note_path(target) { want.clone() } else { stem }
+    for next in [swap_segment(target, old, m), last_segment(plain), plain.clone(), "/$plain", want.clone(), "/$want"] {
+        if link_path(next) == next && resolve_wikilink(after, from, next) == .Some(want.clone()) { return .Change(next.clone()) }
+    }
+    .Impossible
+}
+
+/// Puts the new name at the place of the old name in the target, and keeps the other folders.
+priv fn swap_segment(target: str, old: str, m: Move) -> str {
+    let parts = target.split("/")
+    let below = old.split("/").len() - m.from.split("/").len()
+    if below >= parts.len() { return target.clone() }
+    let at = parts.len() - 1 - below
+    let name = last_segment(m.to)
+    parts[at] = if below > 0 || is_note_path(parts[at]) { name } else { without_note_extension(name) }
+    std.text.join(parts, "/")
+}
+
+priv fn last_segment(rel: str) -> str {
+    let parts = rel.split("/")
+    parts[parts.len() - 1].clone()
+}

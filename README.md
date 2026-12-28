@@ -15,7 +15,9 @@ A native macOS editor with a live preview for Obsidian and GitHub Flavored Markd
 
 - **Editor and live preview:** Edit, Split and Preview modes. The preview changes with each keystroke. In Split mode, a scroll of one pane moves the other pane to the same place. The editor has undo, redo, a text clipboard, and word and character counts.
 - **Find in the note:** <kbd>⌘F</kbd> marks all matches and shows a match counter. The search ignores case until you turn on `Aa`.
-- **Settings that stay:** Bloodmark remembers the theme, the mode, the sizes, the sidebar, the split and the last note.
+- **File actions in the sidebar:** a right click on a note or a folder can rename it, move it to the Trash or show it in Finder. A rename also updates the wikilinks and embeds that point to the item.
+- **Outline:** <kbd>⇧⌘L</kbd> shows the headings of the note. A click goes to the heading, and the panel marks the current section.
+- **Settings that stay:** Bloodmark remembers the theme, the mode, the sizes, the sidebar, the outline, the split and the last note.
 - **GitHub Flavored Markdown:** tables, task lists, strikethrough, alerts, autolinks and fenced code. A click on a checkbox in the preview changes the note.
 - **Obsidian syntax:** `[[wikilinks]]`, `![[embeds]]`, `==highlights==`, `#tags`, `%%comments%%`, YAML properties and foldable callouts.
 - **Diagrams, math and code:** Mermaid diagrams, LaTeX formulas in STIX Two Math, and code colors for 12 language groups. A block with an error shows a message.
@@ -45,6 +47,7 @@ The general form is `./bloodmark [path] [flags]`. `path` is a vault folder or on
 |---|---|
 | `--mode edit\|split\|preview` | The first view. The default is the last mode, or `split` |
 | `--theme dark\|light` | The first theme. The default is the last theme, or `dark` |
+| `--outline show\|hide` | Shows or hides the outline |
 | `--find <text>` | Opens Find with this text |
 | `--headless-render <png> --frames <n>` | Draws a maximum of `n` frames without a window and saves the last one as a PNG file. It does not read or write the settings |
 
@@ -84,6 +87,7 @@ Without `CODESIGN_IDENTITY`, the script produces a locally ad-hoc-signed bundle 
 | <kbd>⌘1</kbd> <kbd>⌘2</kbd> <kbd>⌘3</kbd> | Edit, Split or Preview mode |
 | <kbd>⌘E</kbd> | Next mode |
 | <kbd>⌘B</kbd> | Show or hide the sidebar |
+| <kbd>⇧⌘L</kbd> | Show or hide the outline |
 | <kbd>⌘O</kbd> | Quick switcher. Use <kbd>↑</kbd>, <kbd>↓</kbd>, <kbd>Return</kbd> and <kbd>Esc</kbd> in the list |
 | <kbd>⌘N</kbd> | New note. <kbd>Return</kbd> creates it, and <kbd>Esc</kbd> cancels |
 | <kbd>⌘S</kbd> | Save |

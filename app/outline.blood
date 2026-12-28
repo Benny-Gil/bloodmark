@@ -1,0 +1,180 @@
+/// The outline panel: the headings of the open note, and the section that the panes show.
+namespace bm.app
+
+priv const OUTLINE_W: f32 = 210.0
+/// In a narrow window the panel gives most of the room to the panes.
+priv const OUTLINE_SHARE: f32 = 0.3
+priv const OUTLINE_ROW_H: f32 = 26.0
+
+pub fn outline_id() -> ui.Id { ui.key("root").child("body").child("lower").child("main").child("panes").child("outline") }
+pub fn outline_row_id(ix: u64) -> ui.Id { outline_id().child("list").index(ix) }
+
+/// `main_w` is the width of the panes and the panel together.
+pub fn outline_width(s: Shell, main_w: f32) -> f32 {
+    if !s.outline { return 0.0 }
+    let want = OUTLINE_W * s.ui_scale()
+    let share = main_w * OUTLINE_SHARE
+    if want < share { want } else { share }
+}
+
+/// The top-level block that contains an offset. A heading can be inside a quote or a list.
+pub fn Shell.block_at(s: Shell, at: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..s.doc.blocks.len() {
+        if s.doc.blocks[i].span.start > at { break }
+        out = i
+    }
+    out
+}
+
+/// Moves the editor and the preview to a heading.
+fn Shell.go_to_heading(mut s: Shell, ix: u64) {
+    if ix >= s.doc.toc.len() { return }
+    let at = s.doc.toc[ix].span.start
+    s.note.editor.select(at, at)
+    s.note.editor.scroll = s.note.editor.row_of(at).to_f32() * s.editor_line_h()
+    s.jump = .Some(s.block_at(at))
+    s.jump_tries = 0
+    s.section = .Some(ix)
+    s.section_hold = .Next
+}
+
+/// A heading near the end cannot reach the top of the pane. After a click, this keeps the mark
+/// on that heading until the user scrolls.
+@derive(Copy, Eq, Show)
+pub enum SectionHold {
+    None
+    /// The next settled frame gives the offset.
+    Next
+    At(f32)
+}
+
+/// Finds the current section after the panes are in place. Returns true when the panel needs a
+/// new frame.
+pub fn mark_section(mut w: ui.Scene<Msg>, mut s: Shell) -> bool {
+    let was = s.section
+    if s.doc.toc.is_empty() {
+        s.section = .None
+        s.section_hold = .None
+        return s.outline && was is .Some(_)
+    }
+    let tops: Vec<f32> = []
+    let (at, most, view): (f32, f32, f32) = if s.mode is .Preview {
+        let area = preview_id(s)
+        let .Some(range) = w.scroll_range_for(area.bits) else { return false }
+        let blocks = block_tops(w, s)
+        for t in s.doc.toc {
+            let b = s.block_at(t.span.start)
+            // A frame can have fewer blocks than a note that just changed.
+            if b >= blocks.len() { return false }
+            tops.push(blocks[b])
+        }
+        (w.eph.scroll_at(area, w.now_ns).x, range.most, range.height)
+    } else {
+        let .Some(grid) = drawn_grid(w, s) else { return false }
+        for t in s.doc.toc { tops.push(s.note.editor.row_of(t.span.start).to_f32() * grid.line_h) }
+        (s.note.editor.scroll, s.note.editor.most_scroll(grid), grid.height)
+    }
+    match s.section_hold {
+        .Next => {
+            s.section_hold = .At(at)
+            return false
+        }
+        .At(held) => {
+            if at - held <= 1.0 && held - at <= 1.0 && was is .Some(ix) && ix < tops.len() { return false }
+            s.section_hold = .None
+        }
+        .None => {}
+    }
+    s.section = .Some(section_at(tops, at, most, view))
+    if s.section == was || !s.outline { return false }
+    show_section(mut w, s)
+    w.invalidate()
+    true
+}
+
+/// The last heading above the reading line. The line is at the top of the pane, and it moves
+/// to the bottom during the last screen, so each heading gets its turn.
+pub fn section_at(tops: Vec<f32>, at: f32, most: f32, view: f32) -> u64 {
+    let zone = if view < most { view } else { most }
+    let left = most - at
+    let down = if zone <= 0.0 || left >= zone { 0.0 } else if left <= 0.0 { view } else { view * (1.0 - left / zone) }
+    let out: u64 = 0
+    for i in 0..tops.len() {
+        if tops[i] <= at + down + 1.0 { out = i }
+    }
+    out
+}
+
+/// The scroll offset that puts each top-level block at the top of the preview.
+priv fn block_tops(w: ui.Scene<Msg>, s: Shell) -> Vec<f32> {
+    let doc = preview_id(s).child("doc")
+    let out: Vec<f32> = []
+    let top: Option<f32> = .None
+    for i in 0..w.slab.v.decl.len() {
+        if i >= w.slab.shown.presented.len() { break }
+        let id = w.slab.v.decl.id[i]
+        let .Some(zero) = top else {
+            if id == doc { top = .Some(w.slab.shown.presented[i].y) }
+            continue
+        }
+        if id == doc.index(out.len()) { out.push(w.slab.shown.presented[i].y - zero - 12.0) }
+    }
+    out
+}
+
+/// Scrolls a long outline, so that the marked row stays visible.
+priv fn show_section(mut w: ui.Scene<Msg>, s: Shell) {
+    let .Some(ix) = s.section else { return }
+    let list = outline_id().child("list")
+    let .Some(seen) = w.rect_of(list) else { return }
+    let .Some(row) = w.rect_of(outline_row_id(ix)) else { return }
+    let .Some(range) = w.scroll_range_for(list.bits) else { return }
+    let by = if row.y < seen.y { row.y - seen.y - 6.0 } else if row.y + row.h > seen.y + seen.h { row.y + row.h - seen.y - seen.h + 6.0 } else { return }
+    let _ = w.eph.pan(list, by, range.most, range.height, w.now_ns, .None)
+}
+
+pub fn draw_outline(s: Shell, mut v: ui.View<Msg>, k: Look, width: f32, height: f32) {
+    let us = s.ui_scale()
+    v.row("outline", ui.Box { w: .Fixed(width), h: .Fixed(height), style: v.style(ui.Style { bg: .Some(k.panel) }) }) { mut v =>
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fixed(height), style: v.style(ui.Style { bg: .Some(k.border) }) })
+        v.scroll("list", ui.Box { w: .Fixed(width - 1.0), h: .Fill, gap: 1.0 * us, pad: ui.Insets { left: 8.0 * us, right: 8.0 * us, top: 8.0 * us, bottom: 16.0 * us } }) { mut v =>
+            if s.doc.toc.is_empty() {
+                let words = if s.note.rel.is_empty() && s.has_vault() { "No note is open." } else { "No headings." }
+                v.text("none", words, v.style(ui.Style { color: .Some(k.faint), pad: ui.Insets.all(6.0 * us), font: ui.Font.sized(13.0 * us, ui.FACE_REGULAR) }))
+            }
+            let least: u64 = 6
+            for t in s.doc.toc { if t.level < least { least = t.level } }
+            for i in 0..s.doc.toc.len() { draw_outline_row(s, mut v, k, i, s.doc.toc[i], least, width) }
+        }
+    }
+    v.describe(0, "Outline")
+}
+
+priv fn draw_outline_row(s: Shell, mut v: ui.View<Msg>, k: Look, ix: u64, t: bm.doc.TocEntry, least: u64, width: f32) {
+    let us = s.ui_scale()
+    let on = s.section is .Some(at) && at == ix
+    let bg = if on { wash(k.panel, k.accent, 0.20) } else { k.panel }
+    let hover_bg = if on { wash(k.panel, k.accent, 0.28) } else { k.hover_on(k.panel) }
+    let pressed_bg = if on { wash(k.panel, k.accent, 0.34) } else { k.press_on(k.panel) }
+    let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover_bg), pressed_bg: .Some(pressed_bg), radius: 5.0 * us, clip_children: true })
+    // A narrow panel has smaller steps, so that the text of a deep level stays visible.
+    let step = if width * 0.05 < 12.0 * us { width * 0.05 } else { 12.0 * us }
+    let indent = 8.0 * us + (t.level - least).to_f32() * step
+    let label = if t.text.trim().is_empty() { "Empty heading" } else { t.text.trim() }
+    v.row_ix(ix, ui.Box { h: .Fixed(OUTLINE_ROW_H * us), align: .Center, pad: ui.Insets { left: indent, right: 6.0 * us }, style }) { mut v =>
+        v.on_click(.GoTo(ix))
+        let color = if on || t.level == least { k.text } else { k.muted }
+        v.text("text", label, v.style(ui.Style { color: .Some(color), hover_color: .Some(k.text), inherit_hover: true, font: ui.Font.sized(13.0 * us, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }) }))
+    }
+    v.describe(if on { ui.SELECTED } else { 0 }, label)
+}
+
+/// The full text of the heading below the pointer, because a narrow row cuts it.
+fn outline_hint(s: Shell, hovered: ui.Id) -> str {
+    if !s.outline { return "" }
+    for i in 0..s.doc.toc.len() {
+        if hovered == outline_row_id(i) { return s.doc.toc[i].text.clone() }
+    }
+    ""
+}

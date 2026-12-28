@@ -96,7 +96,9 @@ priv fn rest(moved: f32, view: f32) -> f32 {
 priv fn bound(x: f32, most: f32) -> f32 { if x > most { most } else if x > 0.0 { x } else { 0.0 } }
 
 /// Call this after each turn of the window. Returns true when the window needs one more turn.
-pub fn settle(mut w: ui.Scene<Msg>, mut s: Shell) -> bool {
+pub fn settle(mut w: ui.Scene<Msg>, mut s: Shell) -> bool { settle_panes(mut w, mut s) || mark_section(mut w, mut s) }
+
+priv fn settle_panes(mut w: ui.Scene<Msg>, mut s: Shell) -> bool {
     if s.relaid {
         // The scene still shows the old layout.
         s.relaid = false
@@ -106,6 +108,11 @@ pub fn settle(mut w: ui.Scene<Msg>, mut s: Shell) -> bool {
     if s.select_query && s.find is .Some(f) && w.focused() == find_field_id() {
         s.select_query = false
         let _ = w.eph.select(find_field_id(), 0, f.query.len().to_u32())
+        again = true
+    }
+    if s.select_name && s.renaming is .Some(r) && w.focused() == rename_field_id() {
+        s.select_name = false
+        let _ = w.eph.select(rename_field_id(), 0, r.name.len().to_u32())
         again = true
     }
     if s.mode is .Preview {
@@ -119,6 +126,12 @@ pub fn settle(mut w: ui.Scene<Msg>, mut s: Shell) -> bool {
         s.note.editor.ensure_visible(grid)
         show = .Some(s.note.editor.range().0)
         again = true
+    }
+    if s.jump is .Some(_) && s.jump_tries == 0 && s.section_hold is .Next {
+        // The rows of the click can have an old width, and the last rows cannot reach the top.
+        s.note.editor.fit(grid)
+        s.note.editor.scroll = s.note.editor.row_of(s.note.editor.sel.caret).to_f32() * grid.line_h
+        s.note.editor.clamp_scroll(grid)
     }
     if s.jump is .Some(_) { return follow_jump(mut w, mut s) || again }
     if s.mode is .Split && align(mut w, mut s, grid, show) { again = true }
