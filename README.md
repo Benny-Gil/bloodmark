@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" width="128" height="128" alt="Bloodmark logo" />
+</p>
+
 # Bloodmark
 
 A native macOS editor with a live preview for Obsidian and GitHub Flavored Markdown notes, written in [Blood](https://github.com/anomalyco/blood) and drawn with Metal.
@@ -42,6 +46,17 @@ The general form is `./bloodmark [path] [flags]`. `path` is a vault folder or on
 ```sh
 ./bloodmark samples --mode preview --theme light --headless-render preview.png --frames 5
 ```
+
+### macOS app bundle
+
+To package the compiled binary and icon into a local unsigned `Bloodmark.app` bundle (installed to `~/Applications/Bloodmark.app` by default):
+
+```sh
+./scripts/bundle-macos.sh
+open -a Bloodmark
+```
+
+Pass `--build` to compile `bloodmark` first, `--binary <path>` to package an existing binary, or `--output <path>` to choose a different `.app` destination. Because this creates an unsigned local bundle (no Developer ID signature or notarization), it is intended for local use on your own Mac.
 
 ## Keyboard shortcuts
 
