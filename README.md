@@ -101,6 +101,13 @@ Without `CODESIGN_IDENTITY`, the script produces a locally ad-hoc-signed bundle 
 
 Bloodmark is a Blood workspace with five packages. The first three do not depend on each other.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagram/stack-dark.png">
+  <img alt="Bloodmark architecture: macOS Finder opens notes in bm.app (Metal UI and AppKit shim) or previews them through the Swift Quick Look extension linked to bm.quicklook. Both share bm.doc (Markdown and Obsidian parsing) and bm.diagram (Mermaid, syntax highlighting, and LaTeX math). bm.app reads and writes vault notes via bm.vault and stores preferences in prefs.txt." src="docs/diagram/stack.png">
+</picture>
+
+The diagram source is [docs/diagram/stack.html](docs/diagram/stack.html) (generated from [docs/diagram/stack.sd](docs/diagram/stack.sd)).
+
 | Package | Job |
 |---|---|
 | [`bm.doc`](doc/) | Parses Markdown into a document model. It has no host access |

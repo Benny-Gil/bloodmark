@@ -1,0 +1,879 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodmark: native macOS Markdown editor</title>
+<style>:root{--bg:#f8fafd;--fg:#192029;--mute:#6f757c;--line:#c3c8ce;--btn:#fff;--accent:#1f6feb;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) body:not(.sd-light){--bg:#0e1217;--fg:#e8ebf1;--mute:#8a9098;--line:#3c434c;--btn:#161b21;--accent:#569fff;color-scheme:dark}}
+:root[data-theme=dark] body:not(.sd-light),body.sd-dark{--bg:#0e1217;--fg:#e8ebf1;--mute:#8a9098;--line:#3c434c;--btn:#161b21;--accent:#569fff;color-scheme:dark}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font:14px/1.4 ui-sans-serif,system-ui,sans-serif;overflow:hidden}
+.sd-view{position:fixed;inset:0;touch-action:none;cursor:grab;outline:none}
+.sd-view.sd-drag{cursor:grabbing}
+.sd-view>svg{display:block;width:100%;height:100%}
+.sd-view:focus-visible{box-shadow:inset 0 0 0 2px var(--accent)}
+.sd-tools{position:fixed;right:max(12px,env(safe-area-inset-right));top:max(12px,env(safe-area-inset-top));display:flex;gap:4px}
+.sd-tools button{min-width:36px;height:36px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--btn);color:var(--fg);font:600 14px ui-monospace,Menlo,Consolas,monospace;cursor:pointer}
+.sd-tools button:hover{border-color:var(--accent)}
+.sd-tools button:focus-visible,[data-sd-st]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+[data-k]{transition:opacity .15s}
+.sd-dim [data-k]{opacity:.15}
+.sd-dim [data-k].sd-on{opacity:1}
+[data-sd-st]{cursor:pointer}
+.sd-filter [data-sd-st]:not(.sd-sel){opacity:.4}
+.sd-crumbs{position:fixed;left:max(12px,env(safe-area-inset-left));top:max(12px,env(safe-area-inset-top));display:flex;flex-wrap:wrap;align-items:center;gap:6px;max-width:calc(100% - 200px);font:600 13px ui-monospace,Menlo,Consolas,monospace}
+.sd-crumbs button,.sd-crumbs span[aria-current]{padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--btn);color:var(--fg);font:inherit}
+.sd-crumbs button{color:var(--accent);cursor:pointer}
+.sd-crumbs button:hover{border-color:var(--accent)}
+.sd-crumbs button:focus-visible,[data-z]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.sd-crumbs>span[aria-hidden]{color:var(--mute)}
+[data-z]{cursor:zoom-in}
+.sd-levels .sd-view{top:calc(max(12px,env(safe-area-inset-top)) + 44px)}
+@media (prefers-reduced-motion:reduce){[data-k]{transition:none}}
+.sd-player{position:fixed;left:max(12px,env(safe-area-inset-left));bottom:max(12px,env(safe-area-inset-bottom));right:max(12px,env(safe-area-inset-right));display:flex;flex-wrap:wrap;align-items:center;gap:4px;pointer-events:none}
+.sd-player>*{pointer-events:auto}
+.sd-player[hidden]{display:none}
+.sd-player button,.sd-player select{height:36px;min-width:36px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--btn);color:var(--fg);font:600 13px ui-monospace,Menlo,Consolas,monospace;cursor:pointer}
+.sd-player select{max-width:14em}
+.sd-player button:hover,.sd-player select:hover{border-color:var(--accent)}
+.sd-player button:focus-visible,.sd-player select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.sd-cap{margin:0 0 0 6px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--btn);font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;max-width:40em}
+.sd-cap:empty{display:none}
+.sd-cap b{color:var(--accent);font-weight:600}
+.sd-play [data-k=edge],.sd-play [data-k=msg]{opacity:.25}
+.sd-play .sd-act{opacity:1}
+.sd-play .sd-act .rt{stroke:var(--accent);stroke-width:2.6}
+.sd-tk{fill:var(--accent);stroke:var(--bg);stroke-width:2;pointer-events:none}
+.sd-tk.sd-h{fill:var(--bg);stroke:var(--accent);stroke-width:2.2}
+.sd-pulse{animation:sd-pulse .5s ease-out;transform-box:fill-box;transform-origin:center}
+@keyframes sd-pulse{40%{transform:scale(1.08);opacity:.7}}
+@media (prefers-reduced-motion:reduce){.sd-pulse{animation:none}}
+/* Keep the bar off the legend and the credit line at the bottom of the diagram. */
+.sd-view{bottom:calc(60px + env(safe-area-inset-bottom,0px))}
+</style>
+</head>
+<body>
+<main class="sd-view" tabindex="0" aria-label="Diagram. Drag to pan, wheel or plus and minus keys to zoom, arrow keys to step.">
+<svg xmlns="http://www.w3.org/2000/svg" width="1417" height="635" viewBox="0 0 1417 635" role="img" aria-label="Bloodmark: native macOS Markdown editor"><style>text{font-family:Geist,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#192029}.mo{font-family:"JetBrains Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;letter-spacing:.04em}.pg{fill:#f8fafd}.gr{fill:none;stroke:#e5e8ed}.cv{fill:none;stroke:#c3c8ce}.kk{font-size:11px;fill:#1f6feb}.t{font-size:22px;font-weight:700}.lg{font-size:10px;fill:#6f757c}.g{fill:#e6f0fd;fill-opacity:.5;stroke:#1f6feb;stroke-opacity:.45;stroke-width:1.5}.gv{fill:#fbeadc;fill-opacity:.5;stroke:#dd7b2b;stroke-opacity:1}.gn{fill:none;stroke-dasharray:5 4}.gl{font-size:12px;font-weight:600;fill:#1f6feb}.glv{fill:#a64b00}.gp{fill:none}.sh{fill:#192029;fill-opacity:.06}.ti{fill:#fff;stroke:#c3c8ce}.td{fill:#1a2028;stroke:#1a2028}.x{stroke-dasharray:4 3}.ic{fill:none;stroke:#323841;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}.nm{font-size:13px;font-weight:600;text-anchor:middle}.ro{font-size:9.5px;fill:#6f757c;text-anchor:middle}.vl{fill:#f8fafd;fill-opacity:.78}.cd{fill:#fff;stroke:#c3c8ce}.e{fill:none;stroke:#535961;stroke-width:1.4}.em{stroke:#1f6feb;stroke-width:1.6}.d{stroke-dasharray:4 5}.a{fill:#535961}.am{fill:#1f6feb}.el{font-size:10.5px;fill:#535961;text-anchor:middle;paint-order:stroke;stroke:#f8fafd;stroke-width:4px;stroke-linejoin:round}.lm{fill:#1f6feb}.ls{text-anchor:start}.ll{stroke:#c3c8ce;stroke-dasharray:3 4}.k{fill:none;stroke:#fff;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.kf{fill:#fff}.bq{fill:#fff;stroke:#c3c8ce;stroke-width:1.4}.bp{fill:#fff;stroke:#9aa1a9;stroke-width:1.4;stroke-dasharray:2.6 2.2}.ti.s1,.ti.s4,.cd.s1,.cd.s4,.e.s1,.e.s4,.g.s1,.g.s4{stroke:#1f8a4c;stroke-opacity:1}.cd.s1,.cd.s4{fill:#edf8f1}.a.s1,.a.s4,.b.s1,.b.s4{fill:#1f8a4c}.ti.s2,.cd.s2,.e.s2,.g.s2{stroke:#6f52e0;stroke-opacity:1}.cd.s2{fill:#f1eefe}.a.s2,.b.s2{fill:#6f52e0}.ti.s3,.cd.s3,.e.s3,.g.s3{stroke:#9aa1a9;stroke-opacity:1;stroke-dasharray:3 3}.a.s3{fill:#9aa1a9}.ti.s5,.cd.s5,.e.s5,.g.s5{stroke:#b06d08;stroke-opacity:1}.cd.s5{fill:#fdf4e3}.a.s5,.b.s5{fill:#b06d08}.ti.s6,.cd.s6,.e.s6,.g.s6{stroke:#cc3340;stroke-opacity:1}.cd.s6{fill:#fdeeee}.a.s6,.b.s6{fill:#cc3340}.ti.s1,.ti.s2,.ti.s4,.ti.s5,.ti.s6{stroke-width:1.5}.p3{fill:#6f757c}.p6{fill:#6f757c;text-decoration:line-through}.oa{stroke-dasharray:none}@media(prefers-color-scheme:dark){:where(:root:not([data-theme=light])) text{fill:#e8ebf1}:where(:root:not([data-theme=light])) .pg{fill:#0e1217}:where(:root:not([data-theme=light])) .gr{stroke:#1b2025}:where(:root:not([data-theme=light])) .cv{stroke:#3c434c}:where(:root:not([data-theme=light])) .kk,:where(:root:not([data-theme=light])) .gl{fill:#569fff}:where(:root:not([data-theme=light])) .lg,:where(:root:not([data-theme=light])) .ro,:where(:root:not([data-theme=light])) .p3,:where(:root:not([data-theme=light])) .p6{fill:#8a9098}:where(:root:not([data-theme=light])) .g{fill:#1a2a3f;fill-opacity:.35;stroke:#569fff;stroke-opacity:.5}:where(:root:not([data-theme=light])) .gv{fill:#2f2115;fill-opacity:.4;stroke:#e0843e;stroke-opacity:1}:where(:root:not([data-theme=light])) .gn{fill:none}:where(:root:not([data-theme=light])) .glv{fill:#f2a26a}:where(:root:not([data-theme=light])) .gp{fill:#fff}:where(:root:not([data-theme=light])) .vl{fill:#0e1217}:where(:root:not([data-theme=light])) .cd{fill:#161b21;stroke:#3c434c}:where(:root:not([data-theme=light])) .e{stroke:#a0a5ac}:where(:root:not([data-theme=light])) .em{stroke:#569fff}:where(:root:not([data-theme=light])) .a{fill:#a0a5ac}:where(:root:not([data-theme=light])) .am{fill:#569fff}:where(:root:not([data-theme=light])) .el{fill:#a0a5ac;stroke:#0e1217}:where(:root:not([data-theme=light])) .lm{fill:#569fff}:where(:root:not([data-theme=light])) .ll{stroke:#3c434c}:where(:root:not([data-theme=light])) .k{stroke:#0e1217}:where(:root:not([data-theme=light])) .kf{fill:#0e1217}:where(:root:not([data-theme=light])) .bq{fill:#161b21;stroke:#3c434c}:where(:root:not([data-theme=light])) .bp{fill:#161b21;stroke:#6c737c}:where(:root:not([data-theme=light])) .ti.s1,:where(:root:not([data-theme=light])) .ti.s4,:where(:root:not([data-theme=light])) .cd.s1,:where(:root:not([data-theme=light])) .cd.s4,:where(:root:not([data-theme=light])) .e.s1,:where(:root:not([data-theme=light])) .e.s4,:where(:root:not([data-theme=light])) .g.s1,:where(:root:not([data-theme=light])) .g.s4{stroke:#4cc27a}:where(:root:not([data-theme=light])) .cd.s1,:where(:root:not([data-theme=light])) .cd.s4{fill:#13281c}:where(:root:not([data-theme=light])) .a.s1,:where(:root:not([data-theme=light])) .a.s4,:where(:root:not([data-theme=light])) .b.s1,:where(:root:not([data-theme=light])) .b.s4{fill:#4cc27a}:where(:root:not([data-theme=light])) .ti.s2,:where(:root:not([data-theme=light])) .cd.s2,:where(:root:not([data-theme=light])) .e.s2,:where(:root:not([data-theme=light])) .g.s2{stroke:#a48cff}:where(:root:not([data-theme=light])) .cd.s2{fill:#211a3d}:where(:root:not([data-theme=light])) .a.s2,:where(:root:not([data-theme=light])) .b.s2{fill:#a48cff}:where(:root:not([data-theme=light])) .ti.s3,:where(:root:not([data-theme=light])) .cd.s3,:where(:root:not([data-theme=light])) .e.s3,:where(:root:not([data-theme=light])) .g.s3{stroke:#6c737c}:where(:root:not([data-theme=light])) .a.s3{fill:#6c737c}:where(:root:not([data-theme=light])) .ti.s5,:where(:root:not([data-theme=light])) .cd.s5,:where(:root:not([data-theme=light])) .e.s5,:where(:root:not([data-theme=light])) .g.s5{stroke:#dba13a}:where(:root:not([data-theme=light])) .cd.s5{fill:#2b2212}:where(:root:not([data-theme=light])) .a.s5,:where(:root:not([data-theme=light])) .b.s5{fill:#dba13a}:where(:root:not([data-theme=light])) .ti.s6,:where(:root:not([data-theme=light])) .cd.s6,:where(:root:not([data-theme=light])) .e.s6,:where(:root:not([data-theme=light])) .g.s6{stroke:#f0626c}:where(:root:not([data-theme=light])) .cd.s6{fill:#2e1618}:where(:root:not([data-theme=light])) .a.s6,:where(:root:not([data-theme=light])) .b.s6{fill:#f0626c}}:where(:root[data-theme=dark]) text{fill:#e8ebf1}:where(:root[data-theme=dark]) .pg{fill:#0e1217}:where(:root[data-theme=dark]) .gr{stroke:#1b2025}:where(:root[data-theme=dark]) .cv{stroke:#3c434c}:where(:root[data-theme=dark]) .kk,:where(:root[data-theme=dark]) .gl{fill:#569fff}:where(:root[data-theme=dark]) .lg,:where(:root[data-theme=dark]) .ro,:where(:root[data-theme=dark]) .p3,:where(:root[data-theme=dark]) .p6{fill:#8a9098}:where(:root[data-theme=dark]) .g{fill:#1a2a3f;fill-opacity:.35;stroke:#569fff;stroke-opacity:.5}:where(:root[data-theme=dark]) .gv{fill:#2f2115;fill-opacity:.4;stroke:#e0843e;stroke-opacity:1}:where(:root[data-theme=dark]) .gn{fill:none}:where(:root[data-theme=dark]) .glv{fill:#f2a26a}:where(:root[data-theme=dark]) .gp{fill:#fff}:where(:root[data-theme=dark]) .vl{fill:#0e1217}:where(:root[data-theme=dark]) .cd{fill:#161b21;stroke:#3c434c}:where(:root[data-theme=dark]) .e{stroke:#a0a5ac}:where(:root[data-theme=dark]) .em{stroke:#569fff}:where(:root[data-theme=dark]) .a{fill:#a0a5ac}:where(:root[data-theme=dark]) .am{fill:#569fff}:where(:root[data-theme=dark]) .el{fill:#a0a5ac;stroke:#0e1217}:where(:root[data-theme=dark]) .lm{fill:#569fff}:where(:root[data-theme=dark]) .ll{stroke:#3c434c}:where(:root[data-theme=dark]) .k{stroke:#0e1217}:where(:root[data-theme=dark]) .kf{fill:#0e1217}:where(:root[data-theme=dark]) .bq{fill:#161b21;stroke:#3c434c}:where(:root[data-theme=dark]) .bp{fill:#161b21;stroke:#6c737c}:where(:root[data-theme=dark]) .ti.s1,:where(:root[data-theme=dark]) .ti.s4,:where(:root[data-theme=dark]) .cd.s1,:where(:root[data-theme=dark]) .cd.s4,:where(:root[data-theme=dark]) .e.s1,:where(:root[data-theme=dark]) .e.s4,:where(:root[data-theme=dark]) .g.s1,:where(:root[data-theme=dark]) .g.s4{stroke:#4cc27a}:where(:root[data-theme=dark]) .cd.s1,:where(:root[data-theme=dark]) .cd.s4{fill:#13281c}:where(:root[data-theme=dark]) .a.s1,:where(:root[data-theme=dark]) .a.s4,:where(:root[data-theme=dark]) .b.s1,:where(:root[data-theme=dark]) .b.s4{fill:#4cc27a}:where(:root[data-theme=dark]) .ti.s2,:where(:root[data-theme=dark]) .cd.s2,:where(:root[data-theme=dark]) .e.s2,:where(:root[data-theme=dark]) .g.s2{stroke:#a48cff}:where(:root[data-theme=dark]) .cd.s2{fill:#211a3d}:where(:root[data-theme=dark]) .a.s2,:where(:root[data-theme=dark]) .b.s2{fill:#a48cff}:where(:root[data-theme=dark]) .ti.s3,:where(:root[data-theme=dark]) .cd.s3,:where(:root[data-theme=dark]) .e.s3,:where(:root[data-theme=dark]) .g.s3{stroke:#6c737c}:where(:root[data-theme=dark]) .a.s3{fill:#6c737c}:where(:root[data-theme=dark]) .ti.s5,:where(:root[data-theme=dark]) .cd.s5,:where(:root[data-theme=dark]) .e.s5,:where(:root[data-theme=dark]) .g.s5{stroke:#dba13a}:where(:root[data-theme=dark]) .cd.s5{fill:#2b2212}:where(:root[data-theme=dark]) .a.s5,:where(:root[data-theme=dark]) .b.s5{fill:#dba13a}:where(:root[data-theme=dark]) .ti.s6,:where(:root[data-theme=dark]) .cd.s6,:where(:root[data-theme=dark]) .e.s6,:where(:root[data-theme=dark]) .g.s6{stroke:#f0626c}:where(:root[data-theme=dark]) .cd.s6{fill:#2e1618}:where(:root[data-theme=dark]) .a.s6,:where(:root[data-theme=dark]) .b.s6{fill:#f0626c}</style><defs><pattern id="gr" width="24" height="24" patternUnits="userSpaceOnUse" x="23" y="83"><path class="gr" d="M24 .5H.5V24"/></pattern></defs><rect class="pg" width="1417" height="635" rx="12"/><text class="kk mo" x="24" y="36">architecture</text><text class="t" x="24" y="66">Bloodmark: native macOS Markdown editor</text><rect fill="url(#gr)" x="24" y="84" width="1369" height="511" rx="10"/><rect class="cv" x="24.5" y="84.5" width="1368" height="510" rx="10"/><g data-k="group" data-id="core" data-s=""><rect class="g" x="509" y="135" width="652" height="428" rx="12"/></g><g data-k="group" data-id="disk" data-s=""><rect class="g gv" x="1209" y="116" width="152" height="296" rx="12"/></g><g data-k="edge" data-i="0" data-from="finder" data-to="app" data-s=""><path class="e em rt" d="M148 348L477 348Q483 348 483 342L483 314Q483 308 489 308L567 308"/><path class="a am" d="M572 308L565 311L565 305z"/></g><g data-k="edge" data-i="1" data-from="finder" data-to="ql_ext" data-s=""><path class="e rt" d="M148 368L248 368Q254 368 254 374L254 401Q254 407 260 407L290 407"/><path class="a" d="M295 407L288 410L288 404z"/></g><g data-k="edge" data-i="2" data-from="ql_ext" data-to="ql_lib" data-s=""><path class="e rt" d="M363 407L467 407Q473 407 473 413L473 440Q473 446 479 446L567 446"/><path class="a" d="M572 446L565 449L565 443z"/></g><g data-k="edge" data-i="3" data-from="app" data-to="vault" data-s=""><path class="e em rt" d="M640 278L818 278Q824 278 824 272L824 215Q824 209 830 209L891 209"/><path class="a am" d="M896 209L889 212L889 206z"/></g><g data-k="edge" data-i="4" data-from="app" data-to="doc" data-s=""><path class="e em rt" d="M640 318L808 318Q814 318 814 324L814 325Q814 331 820 331L891 331"/><path class="a am" d="M896 331L889 334L889 328z"/></g><g data-k="edge" data-i="5" data-from="app" data-to="diagram" data-s=""><path class="e em rt" d="M640 338L798 338Q804 338 804 344L804 453Q804 459 810 459L891 459"/><path class="a am" d="M896 459L889 462L889 456z"/></g><g data-k="edge" data-i="6" data-from="ql_lib" data-to="doc" data-s=""><path class="e rt" d="M640 436L828 436Q834 436 834 430L834 357Q834 351 840 351L891 351"/><path class="a" d="M896 351L889 354L889 348z"/></g><g data-k="edge" data-i="7" data-from="ql_lib" data-to="diagram" data-s=""><path class="e rt" d="M640 456L788 456Q794 456 794 462L794 473Q794 479 800 479L891 479"/><path class="a" d="M896 479L889 482L889 476z"/></g><g data-k="edge" data-i="8" data-from="vault" data-to="notes" data-s=""><path class="e em rt" d="M964 209L1177 209Q1183 209 1183 203L1183 196Q1183 190 1189 190L1246 190"/><path class="a am" d="M1251 190L1244 193L1244 187z"/></g><g data-k="edge" data-i="9" data-from="app" data-to="prefs" data-s=""><path class="e d rt" d="M640 298L1167 298Q1173 298 1173 304L1173 312Q1173 318 1179 318L1246 318"/><path class="a" d="M1251 318L1244 321L1244 315z"/></g><g data-k="node" data-id="finder" data-s=""><rect class="sh" x="84" y="329" width="60" height="60" rx="12"/><rect class="ti" x="84" y="328" width="60" height="60" rx="12"/><image href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbDpzcGFjZT0icHJlc2VydmUiIHdpZHRoPSIyMDkiIGhlaWdodD0iMjU2IiB2aWV3Qm94PSIwIDAgODE0IDEwMDAiPjxwYXRoIGQ9Ik03ODguMSAzNDAuOWMtNS44IDQuNS0xMDguMiA2Mi4yLTEwOC4yIDE5MC41IDAgMTQ4LjQgMTMwLjMgMjAwLjkgMTM0LjIgMjAyLjItLjYgMy4yLTIwLjcgNzEuOS02OC43IDE0MS45LTQyLjggNjEuNi04Ny41IDEyMy4xLTE1NS41IDEyMy4xcy04NS41LTM5LjUtMTY0LTM5LjVjLTc2LjUgMC0xMDMuNyA0MC44LTE2NS45IDQwLjhzLTEwNS42LTU3LTE1NS41LTEyN0M0Ni43IDc5MC43IDAgNjYzIDAgNTQxLjhjMC0xOTQuNCAxMjYuNC0yOTcuNSAyNTAuOC0yOTcuNSA2Ni4xIDAgMTIxLjIgNDMuNCAxNjIuNyA0My40IDM5LjUgMCAxMDEuMS00NiAxNzYuMy00NiAyOC41IDAgMTMwLjkgMi42IDE5OC4zIDk5LjJ6bS0yMzQtMTgxLjVjMzEuMS0zNi45IDUzLjEtODguMSA1My4xLTEzOS4zIDAtNy4xLS42LTE0LjMtMS45LTIwLjEtNTAuNiAxLjktMTEwLjggMzMuNy0xNDcuMSA3NS44LTI4LjUgMzIuNC01NS4xIDgzLjYtNTUuMSAxMzUuNSAwIDcuOCAxLjMgMTUuNiAxLjkgMTguMSAzLjIuNiA4LjQgMS4zIDEzLjYgMS4zIDQ1LjQgMCAxMDIuNS0zMC40IDEzNS41LTcxLjN6Ii8+PC9zdmc+" x="97" y="341" width="34" height="34"/><rect class="vl" x="62" y="396" width="104" height="17" rx="3"/><text class="nm" x="114" y="409">macOS Finder</text><rect class="vl" x="58" y="415" width="112" height="13" rx="3"/><text class="ro mo" x="114" y="425">open with · space</text></g><g data-k="node" data-id="ql_ext" data-s=""><rect class="sh" x="299" y="378" width="60" height="60" rx="12"/><rect class="ti td" x="299" y="377" width="60" height="60" rx="12"/><image href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHByZXNlcnZlQXNwZWN0UmF0aW89InhNaWRZTWlkIiB2aWV3Qm94PSIwIDAgMjU2IDI1NiI+CiAgPGxpbmVhckdyYWRpZW50IGlkPSJhIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgeDE9Ii0xODQ1LjUiIHkxPSIxMjU1LjYiIHgyPSItMTc5Ny4xIiB5Mj0iOTgxLjMiIGdyYWRpZW50VHJhbnNmb3JtPSJyb3RhdGUoMTgwIC04NDYuNiA2MjMuMykiPgogICAgPHN0b3Agb2Zmc2V0PSIwIiBzdHlsZT0ic3RvcC1jb2xvcjojZmFhZTQyIi8+CiAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0eWxlPSJzdG9wLWNvbG9yOiNlZjNlMzEiLz4KICA8L2xpbmVhckdyYWRpZW50PgogIDxwYXRoIGZpbGw9InVybCgjYSkiIGQ9Ik01Ni45IDBoMTQxLjhhNTYuNSA1Ni41IDAgMCAxIDU3LjQgNTkuMVYxOTcuNGE1Ni42IDU2LjYgMCAwIDEtNTcuNSA1OC42bC0xNDQuMi0uMWE1NyA1NyAwIDAgMS01NC01Ni44VjU2LjlBNTYuOCA1Ni44IDAgMCAxIDUzLjcuMmMxLS4yIDIuMS0uMiAzLjItLjJ6Ii8+CiAgPGxpbmVhckdyYWRpZW50IGlkPSJiIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgeDE9IjEzMC42IiB5MT0iNC4xIiB4Mj0iOTUuMiIgeTI9IjIwNC45Ij4KICAgIDxzdG9wIG9mZnNldD0iMCIgc3R5bGU9InN0b3AtY29sb3I6I2UzOWYzYSIvPgogICAgPHN0b3Agb2Zmc2V0PSIxIiBzdHlsZT0ic3RvcC1jb2xvcjojZDMzOTI5Ii8+CiAgPC9saW5lYXJHcmFkaWVudD4KICA8cGF0aCBmaWxsPSJ1cmwoI2IpIiBkPSJNMjE2IDIwOS40YTM5IDM5IDAgMCAwLTExLjYtMTEuOWMtNC0yLjctOC43LTQuNC0xMy41LTQuNi0zLjQtLjItNi44LjQtMTAgMS42YTY1LjIgNjUuMiAwIDAgMC05LjMgNC4zYy0zLjUgMS44LTcgMy42LTEwLjcgNS4xLTQuNCAxLjgtOSAzLjItMTMuNyA0LjJhODkgODkgMCAwIDEtMTcuOCAxLjQgMTIwLjMgMTIwLjMgMCAwIDEtNzcuMi0zMCAxNDUuNCAxNDUuNCAwIDAgMS0yMi44LTI1LjEgNDYuNiA0Ni42IDAgMCAxLTMtNC43TDAgMTIxLjJWNTYuN0E1Ni42IDU2LjYgMCAwIDEgNTYuNiAwaDUwLjVsMzcuNCAzOGM4NC40IDU3LjQgNTcuMSAxMjAuNyA1Ny4xIDEyMC43czI0IDI3IDE0LjQgNTAuN3oiLz4KICA8cGF0aCBmaWxsPSIjRkZGIiBkPSJNMTQ0LjcgMzhjODQuNCA1Ny40IDU3LjEgMTIwLjcgNTcuMSAxMjAuN3MyNCAyNy4xIDE0LjMgNTAuOGMwIDAtOS45LTE2LjYtMjYuNS0xNi42LTE2IDAtMjUuNCAxNi42LTU3LjYgMTYuNi03MS43IDAtMTA1LjYtNTkuOS0xMDUuNi01OS45QzkxIDE5Mi4xIDEzNS4xIDE2MiAxMzUuMSAxNjJjLTI5LjEtMTYuOS05MS05Ny43LTkxLTk3LjcgNTMuOSA0NS45IDc3LjIgNTggNzcuMiA1OC0xMy45LTExLjUtNTIuOS02Ny43LTUyLjktNjcuNyAzMS4yIDMxLjYgOTMuMiA3NS43IDkzLjIgNzUuN0MxNzkuMiA4MS41IDE0NC43IDM4IDE0NC43IDM4eiIvPgo8L3N2Zz4K" x="312" y="390" width="34" height="34"/><rect class="vl" x="287" y="445" width="85" height="17" rx="3"/><text class="nm" x="329" y="458">Quick Look</text><rect class="vl" x="282" y="464" width="94" height="13" rx="3"/><text class="ro mo" x="329" y="474">Swift · .appex</text></g><g data-k="group" data-id="core" data-s=""><text class="gl" x="521" y="159">Bloodmark · Blood workspace</text></g><g data-k="node" data-id="app" data-s=""><rect class="sh" x="576" y="269" width="60" height="80" rx="12"/><rect class="ti" x="576" y="268" width="60" height="80" rx="12"/><path class="ic" transform="translate(591 293) scale(1.25)" d="M5 4h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM5 13h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM8 7.5h.01M8 16.5h.01"/><rect class="vl" x="577" y="356" width="58" height="17" rx="3"/><text class="nm" x="606" y="369">bm.app</text><rect class="vl" x="535" y="375" width="142" height="13" rx="3"/><text class="ro mo" x="606" y="385">Metal UI · AppKit shim</text></g><g data-k="node" data-id="ql_lib" data-s=""><rect class="sh" x="576" y="417" width="60" height="60" rx="12"/><rect class="ti" x="576" y="416" width="60" height="60" rx="12"/><path class="ic" transform="translate(591 431) scale(1.25)" d="M5 4h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM5 13h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM8 7.5h.01M8 16.5h.01"/><rect class="vl" x="557" y="484" width="99" height="17" rx="3"/><text class="nm" x="606" y="497">bm.quicklook</text><rect class="vl" x="547" y="503" width="118" height="13" rx="3"/><text class="ro mo" x="606" y="513">HTML5 · inline SVG</text></g><g data-k="node" data-id="vault" data-s=""><rect class="sh" x="900" y="180" width="60" height="60" rx="12"/><rect class="ti" x="900" y="179" width="60" height="60" rx="12"/><path class="ic" transform="translate(915 194) scale(1.25)" d="M5 4h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM5 13h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM8 7.5h.01M8 16.5h.01"/><rect class="vl" x="897" y="247" width="67" height="17" rx="3"/><text class="nm" x="930" y="260">bm.vault</text><rect class="vl" x="865" y="266" width="130" height="13" rx="3"/><text class="ro mo" x="930" y="276">scan · search · poll</text></g><g data-k="node" data-id="doc" data-s=""><rect class="sh" x="900" y="312" width="60" height="60" rx="12"/><rect class="ti" x="900" y="311" width="60" height="60" rx="12"/><path class="ic" transform="translate(915 326) scale(1.25)" d="M5 4h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM5 13h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM8 7.5h.01M8 16.5h.01"/><rect class="vl" x="901" y="379" width="58" height="17" rx="3"/><text class="nm" x="930" y="392">bm.doc</text><rect class="vl" x="868" y="398" width="124" height="13" rx="3"/><text class="ro mo" x="930" y="408">Markdown · Obsidian</text></g><g data-k="node" data-id="diagram" data-s=""><rect class="sh" x="900" y="440" width="60" height="60" rx="12"/><rect class="ti" x="900" y="439" width="60" height="60" rx="12"/><path class="ic" transform="translate(915 454) scale(1.25)" d="M5 4h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM5 13h14a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM8 7.5h.01M8 16.5h.01"/><rect class="vl" x="887" y="507" width="87" height="17" rx="3"/><text class="nm" x="930" y="520">bm.diagram</text><rect class="vl" x="862" y="526" width="136" height="13" rx="3"/><text class="ro mo" x="930" y="536">Mermaid · code · math</text></g><g data-k="group" data-id="disk" data-s=""><text class="gl glv" x="1221" y="140">Local disk</text></g><g data-k="node" data-id="notes" data-s=""><rect class="sh" x="1255" y="161" width="60" height="60" rx="12"/><rect class="ti" x="1255" y="160" width="60" height="60" rx="12"/><image href="data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjA4IDEyOCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIiBmaWxsPSJub25lIj48ZyBmaWxsPSIjMDAwIj48cGF0aCBmaWxsLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik0xNSAxMGE1IDUgMCAwIDAtNSA1djk4YTUgNSAwIDAgMCA1IDVoMTc4YTUgNSAwIDAgMCA1LTVWMTVhNSA1IDAgMCAwLTUtNXpNMCAxNUExNSAxNSAwIDAgMSAxNSAwaDE3OGExNSAxNSAwIDAgMSAxNSAxNXY5OGExNSAxNSAwIDAgMS0xNSAxNUgxNWExNSAxNSAwIDAgMS0xNS0xNXoiIGNsaXAtcnVsZT0iZXZlbm9kZCIvPjxwYXRoIGQ9Ik0zMCA5OFYzMGgyMGwyMCAyNSAyMC0yNWgyMHY2OEg5MFY1OUw3MCA4NCA1MCA1OXYzOXptMTI1IDAtMzAtMzNoMjBWMzBoMjB2MzVoMjB6Ii8+PC9nPjwvc3ZnPg==" x="1268" y="173" width="34" height="34"/><rect class="vl" x="1242" y="228" width="87" height="17" rx="3"/><text class="nm" x="1285" y="241">Vault notes</text><rect class="vl" x="1235" y="247" width="100" height="13" rx="3"/><text class="ro mo" x="1285" y="257">.md · .markdown</text></g><g data-k="node" data-id="prefs" data-s=""><rect class="sh" x="1255" y="289" width="60" height="60" rx="12"/><rect class="ti" x="1255" y="288" width="60" height="60" rx="12"/><path class="ic" transform="translate(1270 303) scale(1.25)" d="M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/><rect class="vl" x="1252" y="356" width="66" height="17" rx="3"/><text class="nm" x="1285" y="369">Settings</text><rect class="vl" x="1254" y="375" width="63" height="13" rx="3"/><text class="ro mo" x="1285" y="385">prefs.txt</text></g><g data-k="edge" data-i="0" data-from="finder" data-to="app" data-s=""><text class="el mo lm" x="208" y="341">open</text></g><g data-k="edge" data-i="1" data-from="finder" data-to="ql_ext" data-s=""><text class="el mo" x="208" y="361">preview</text></g><g data-k="edge" data-i="2" data-from="ql_ext" data-to="ql_lib" data-s=""><text class="el mo" x="420" y="400">staticlib</text></g><g data-k="edge" data-i="3" data-from="app" data-to="vault" data-s=""><text class="el mo lm" x="731" y="271">load / save</text></g><g data-k="edge" data-i="4" data-from="app" data-to="doc" data-s=""><text class="el mo lm" x="731" y="311">parse</text></g><g data-k="edge" data-i="5" data-from="app" data-to="diagram" data-s=""><text class="el mo lm" x="731" y="331">layout</text></g><g data-k="edge" data-i="6" data-from="ql_lib" data-to="doc" data-s=""><text class="el mo" x="731" y="429">parse</text></g><g data-k="edge" data-i="7" data-from="ql_lib" data-to="diagram" data-s=""><text class="el mo" x="731" y="449">svg</text></g><g data-k="edge" data-i="8" data-from="vault" data-to="notes" data-s=""><text class="el mo lm" x="1072" y="202">atomic save / poll</text></g><g data-k="edge" data-i="9" data-from="app" data-to="prefs" data-s=""><text class="el mo" x="731" y="291">read / write</text></g><path class="e em" d="M24 616h30"/><text class="lg mo" x="60" y="619">main flow</text><path class="e" d="M142 616h30"/><text class="lg mo" x="178" y="619">connection</text><path class="e d" d="M266 616h30"/><text class="lg mo" x="302" y="619">async / indirect</text><text class="lg mo" x="1393" y="619" text-anchor="end">icons: svgl</text></svg></main>
+<div class="sd-tools" role="toolbar" aria-label="Zoom"><button type="button" data-act="in" aria-label="Zoom in">+</button><button type="button" data-act="out" aria-label="Zoom out">&#8722;</button><button type="button" data-act="fit">fit</button></div>
+<nav class="sd-crumbs" aria-label="Levels" hidden></nav>
+<div class="sd-player" role="group" aria-label="Story player"><select aria-label="Story"></select><button type="button" data-p="back" aria-label="Step back">&#9664;&#9664;</button><button type="button" data-p="play" aria-label="Play">&#9654;</button><button type="button" data-p="next" aria-label="Step forward">&#9654;&#9654;</button><button type="button" data-p="speed" aria-label="Speed">1x</button><p class="sd-cap" aria-live="polite"></p></div>
+<script type="application/json" id="sd-data">{"type":"arch","title":"Bloodmark: native macOS Markdown editor","levels":[],"stories":[{"title":"Main path","mode":"steps","total":9000,"beats":[{"t":0,"d":1600,"moves":[{"i":0,"back":false,"hollow":false,"cap":"open","label":"open"}],"node":null},{"t":1600,"d":1600,"moves":[{"i":3,"back":false,"hollow":false,"cap":"load / save","label":"load / save"}],"node":null},{"t":3200,"d":1600,"moves":[{"i":4,"back":false,"hollow":false,"cap":"parse","label":"parse"}],"node":null},{"t":4800,"d":1600,"moves":[{"i":5,"back":false,"hollow":false,"cap":"layout","label":"layout"}],"node":null},{"t":6400,"d":1600,"moves":[{"i":8,"back":false,"hollow":false,"cap":"atomic save / poll","label":"atomic save / poll"}],"node":null}]}],"variants":{},"order":[{"k":"node","id":"finder"},{"k":"node","id":"ql_ext"},{"k":"node","id":"app"},{"k":"node","id":"ql_lib"},{"k":"node","id":"vault"},{"k":"node","id":"doc"},{"k":"node","id":"diagram"},{"k":"node","id":"notes"},{"k":"node","id":"prefs"}]}</script>
+<script>// The swe-diagrams viewer: pan, zoom, hover, a status filter, and steps.
+// The SVG marks each part with data-k (node, group, edge, msg).
+(function () {
+  "use strict";
+  var view = document.querySelector(".sd-view");
+  var data = JSON.parse(document.getElementById("sd-data").textContent);
+  var WORDS = ["", "done", "wip", "plan", "add", "mod", "del"];
+  var svg, parts, home, vb;
+  var keys = [];
+
+  // Shows the SVG `el`. A diagram with levels swaps the SVG.
+  function mount(el) {
+    svg = el;
+    parts = svg.querySelectorAll("[data-k]");
+    var base = svg.viewBox.baseVal;
+    home = { x: base.x, y: base.y, w: base.width, h: base.height };
+    vb = Object.assign({}, home);
+    svg.removeAttribute("width");
+    svg.removeAttribute("height");
+    filter = "";
+    step = -1;
+    legend();
+    show();
+  }
+
+  function show() {
+    svg.setAttribute("viewBox", vb.x + " " + vb.y + " " + vb.w + " " + vb.h);
+  }
+
+  // A screen point in the units of the SVG.
+  function point(cx, cy) {
+    var m = svg.getScreenCTM();
+    var p = new DOMPoint(cx, cy).matrixTransform(m.inverse());
+    return { x: p.x, y: p.y, s: m.a };
+  }
+
+  // The point under (cx, cy) stays in place, so a zoom follows the pointer.
+  function zoom(k, cx, cy) {
+    var r = view.getBoundingClientRect();
+    if (cx === undefined) {
+      cx = r.left + r.width / 2;
+      cy = r.top + r.height / 2;
+    }
+    var w = Math.min(Math.max(vb.w / k, home.w / 20), home.w * 4);
+    k = vb.w / w;
+    var p = point(cx, cy);
+    vb.x = p.x - (p.x - vb.x) / k;
+    vb.y = p.y - (p.y - vb.y) / k;
+    vb.w = w;
+    vb.h = vb.h / k;
+    show();
+  }
+
+  function fit() {
+    vb = Object.assign({}, home);
+    show();
+  }
+
+  function pan(dx, dy) {
+    var s = svg.getScreenCTM().a;
+    vb.x -= dx / s;
+    vb.y -= dy / s;
+    show();
+  }
+
+  // Highlight: the parts in `on` stay bright and the rest dims. No list
+  // clears the highlight.
+  function light(on) {
+    svg.classList.toggle("sd-dim", !!on);
+    parts.forEach(function (el) {
+      el.classList.remove("sd-on");
+    });
+    (on || []).forEach(function (el) {
+      el.classList.add("sd-on");
+    });
+  }
+
+  function all(sel) {
+    return Array.prototype.slice.call(svg.querySelectorAll(sel));
+  }
+
+  function q(v) {
+    return '"' + String(v).replace(/["\\]/g, "\\$&") + '"';
+  }
+
+  function node(id) {
+    return all("[data-k=node][data-id=" + q(id) + "],[data-k=group][data-id=" + q(id) + "]");
+  }
+
+  // A node, its edges, and the nodes at the other end of them.
+  function around(id) {
+    var on = node(id);
+    all("[data-from=" + q(id) + "],[data-to=" + q(id) + "]").forEach(function (e) {
+      on.push(e);
+      on = on.concat(node(e.dataset.from === id ? e.dataset.to : e.dataset.from));
+    });
+    return on;
+  }
+
+  var filter = "";
+  var step = -1;
+
+  // The lasting highlight: the status filter, else the current step.
+  function rest() {
+    if (filter) return light(all("[data-s=" + q(filter) + "]"));
+    if (step >= 0) return light(stepParts(step));
+    light(null);
+  }
+
+  function stepParts(k) {
+    var s = data.order[k];
+    if (s.k === "msg") {
+      var m = all("[data-k=msg][data-i=" + q(s.i) + "]");
+      var f = m[0] && m[0].dataset;
+      return f ? m.concat(node(f.from), node(f.to)) : m;
+    }
+    return node(s.id);
+  }
+
+  // Moves the view when the current step is out of sight.
+  function reveal(els) {
+    var b = null;
+    els.forEach(function (el) {
+      var r = el.getBBox();
+      if (!b) b = { x0: r.x, y0: r.y, x1: r.x + r.width, y1: r.y + r.height };
+      else {
+        b.x0 = Math.min(b.x0, r.x);
+        b.y0 = Math.min(b.y0, r.y);
+        b.x1 = Math.max(b.x1, r.x + r.width);
+        b.y1 = Math.max(b.y1, r.y + r.height);
+      }
+    });
+    if (!b) return;
+    if (b.x0 < vb.x || b.y0 < vb.y || b.x1 > vb.x + vb.w || b.y1 > vb.y + vb.h) {
+      vb.x = (b.x0 + b.x1) / 2 - vb.w / 2;
+      vb.y = (b.y0 + b.y1) / 2 - vb.h / 2;
+      show();
+    }
+  }
+
+  function go(d) {
+    var n = data.order.length;
+    if (!n) return;
+    step = Math.min(Math.max(step + d, 0), n - 1);
+    filter = "";
+    mark();
+    var els = stepParts(step);
+    light(els);
+    reveal(els);
+  }
+
+  // Legend entries of the statuses become buttons.
+  function legend() {
+    keys = [];
+    all("[data-sd-b]").forEach(function (u) {
+      var n = +u.getAttribute("data-sd-b");
+      if (!n || u.closest("[data-k]")) return;
+      var word = WORDS[n];
+      var label = u.nextElementSibling;
+      [u, label].forEach(function (el) {
+        if (!el) return;
+        el.setAttribute("data-sd-st", word);
+        keys.push(el);
+      });
+      u.setAttribute("tabindex", "0");
+      u.setAttribute("role", "button");
+      u.setAttribute("aria-label", "Show only " + (label ? label.textContent : word));
+    });
+  }
+
+  function mark() {
+    svg.classList.toggle("sd-filter", !!filter);
+    keys.forEach(function (el) {
+      el.classList.toggle("sd-sel", el.getAttribute("data-sd-st") === filter);
+      if (el.getAttribute("role")) el.setAttribute("aria-pressed", String(el.getAttribute("data-sd-st") === filter));
+    });
+  }
+
+  function pick(word) {
+    filter = filter === word ? "" : word;
+    step = -1;
+    mark();
+    rest();
+  }
+
+  // Pointer input: drag pans, two pointers pinch.
+  var ptrs = new Map();
+  var pinch = 0;
+  var moved = false;
+
+  view.addEventListener("pointerdown", function (e) {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    moved = false;
+    pinch = 0;
+  });
+
+  view.addEventListener("pointermove", function (e) {
+    var p = ptrs.get(e.pointerId);
+    if (!p) return;
+    if (ptrs.size === 2) {
+      var other = Array.from(ptrs.entries()).filter(function (kv) {
+        return kv[0] !== e.pointerId;
+      })[0][1];
+      var d = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+      if (pinch) zoom(d / pinch, (e.clientX + other.x) / 2, (e.clientY + other.y) / 2);
+      pinch = d;
+    } else if (moved || Math.abs(e.clientX - p.x) + Math.abs(e.clientY - p.y) > 3) {
+      // The capture starts only after a move, so a click still reaches its target.
+      if (!moved) view.setPointerCapture(e.pointerId);
+      moved = true;
+      view.classList.add("sd-drag");
+      pan(e.clientX - p.x, e.clientY - p.y);
+    } else {
+      return;
+    }
+    p.x = e.clientX;
+    p.y = e.clientY;
+  });
+
+  function up(e) {
+    ptrs.delete(e.pointerId);
+    pinch = 0;
+    if (!ptrs.size) view.classList.remove("sd-drag");
+  }
+  view.addEventListener("pointerup", up);
+  view.addEventListener("pointercancel", up);
+
+  view.addEventListener(
+    "wheel",
+    function (e) {
+      e.preventDefault();
+      var dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+      zoom(Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0015)), e.clientX, e.clientY);
+    },
+    { passive: false }
+  );
+
+  view.addEventListener("pointerover", function (e) {
+    if (ptrs.size) return;
+    var n = e.target.closest("[data-k=node]");
+    if (n) light(around(n.dataset.id));
+  });
+
+  view.addEventListener("pointerout", function (e) {
+    var n = e.target.closest("[data-k=node]");
+    if (n && !(e.relatedTarget && n.contains(e.relatedTarget))) rest();
+  });
+
+  view.addEventListener("click", function (e) {
+    var k = e.target.closest("[data-sd-st]");
+    if (k && !moved) pick(k.getAttribute("data-sd-st"));
+  });
+
+  document.querySelector(".sd-tools").addEventListener("click", function (e) {
+    var b = e.target.closest("button");
+    if (!b) return;
+    var act = b.getAttribute("data-act");
+    if (act === "in") zoom(1.25);
+    else if (act === "out") zoom(0.8);
+    else fit();
+  });
+
+  document.addEventListener("keydown", function (e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    var k = e.target.closest && e.target.closest("[data-sd-st]");
+    if (k && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      return pick(k.getAttribute("data-sd-st"));
+    }
+    if (e.target.tagName === "BUTTON" && (e.key === "Enter" || e.key === " ")) return;
+    var done = true;
+    if (e.key === "+" || e.key === "=") zoom(1.25);
+    else if (e.key === "-" || e.key === "_") zoom(0.8);
+    else if (e.key === "0") fit();
+    else if (e.key === "ArrowRight" || e.key === "ArrowDown") go(1);
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") go(step < 0 ? 1 : -1);
+    else if (e.key === "Escape") {
+      filter = "";
+      step = -1;
+      mark();
+      rest();
+    } else done = false;
+    if (done) e.preventDefault();
+  });
+
+  mount(view.querySelector("svg"));
+
+  // The levels script moves the view and swaps the SVG through this object.
+  window.sdViewer = {
+    data: data,
+    mount: mount,
+    svg: function () {
+      return svg;
+    },
+    box: function (b) {
+      if (b) {
+        vb = Object.assign({}, b);
+        show();
+      }
+      return Object.assign({}, vb);
+    },
+    home: function () {
+      return Object.assign({}, home);
+    },
+    moved: function () {
+      return moved;
+    },
+  };
+})();
+// Levels: a click or Enter on a node with a zoom mark (data-z) opens its
+// detail level. The hash holds the path, so the back button goes up.
+(function () {
+  "use strict";
+  var sd = window.sdViewer;
+  var data = sd.data;
+  if (!data.levels || data.levels.length < 2) return;
+  var view = document.querySelector(".sd-view");
+  var nav = document.querySelector(".sd-crumbs");
+  var player = document.querySelector(".sd-player");
+  var still = window.matchMedia("(prefers-reduced-motion: reduce)");
+  var levels = {};
+  data.levels.forEach(function (l) {
+    levels[l.path] = l;
+  });
+  levels[""].el = sd.svg();
+  levels[""].order = data.order;
+  var cur = "";
+  var busy = false;
+  // The paths of the history entries of this page, so a move up can go back.
+  var trail = [];
+
+  function svgOf(lv) {
+    if (!lv.el) {
+      var t = document.createElement("template");
+      t.innerHTML = lv.svg.trim();
+      lv.el = t.content.firstElementChild;
+    }
+    return lv.el;
+  }
+
+  function parentOf(path) {
+    var k = path.lastIndexOf("/");
+    return k < 0 ? "" : path.slice(0, k);
+  }
+
+  function q(v) {
+    return '"' + String(v).replace(/["\\]/g, "\\$&") + '"';
+  }
+
+  function zoomNode(id) {
+    return sd.svg().querySelector("[data-z][data-id=" + q(id) + "]");
+  }
+
+  // Shows level `path` with no motion.
+  function put(path) {
+    var lv = levels[path];
+    var el = svgOf(lv);
+    var old = sd.svg();
+    if (old !== el) view.replaceChild(el, old);
+    data.order = lv.order;
+    sd.mount(el);
+    cur = path;
+    // The stories move on the top level only.
+    if (player) player.hidden = path !== "";
+    el.querySelectorAll("[data-z]").forEach(function (n) {
+      n.setAttribute("tabindex", "0");
+      n.setAttribute("role", "button");
+      var name = n.querySelector(".nm");
+      n.setAttribute("aria-label", "Open the detail of " + (name ? name.textContent : n.dataset.id));
+    });
+    crumbs();
+  }
+
+  function title(path) {
+    var t = levels[path].title;
+    return t || (path ? path.split("/").pop() : data.type + " diagram");
+  }
+
+  function crumbs() {
+    nav.textContent = "";
+    var parts = cur ? cur.split("/") : [];
+    for (var k = 0; k <= parts.length; k++) {
+      var path = parts.slice(0, k).join("/");
+      if (k) {
+        var sep = document.createElement("span");
+        sep.textContent = "\u203a";
+        sep.setAttribute("aria-hidden", "true");
+        nav.appendChild(sep);
+      }
+      var b = document.createElement(k < parts.length ? "button" : "span");
+      b.textContent = title(path);
+      if (k < parts.length) {
+        b.type = "button";
+        b.dataset.path = path;
+      } else b.setAttribute("aria-current", "page");
+      nav.appendChild(b);
+    }
+  }
+
+  // A box around the node box, with the shape of the view.
+  function around(r) {
+    var v = sd.box();
+    var a = v.w / v.h;
+    var w = Math.max(r.width * 2.4, r.height * 2.4 * a);
+    var h = w / a;
+    return { x: r.x + r.width / 2 - w / 2, y: r.y + r.height / 2 - h / 2, w: w, h: h };
+  }
+
+  function ease(t) {
+    return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+  }
+
+  // Moves the view box from `a` to `b` in `ms`, then calls `done`.
+  function glide(a, b, ms, done) {
+    var t0 = performance.now();
+    function frame(now) {
+      var t = Math.min((now - t0) / ms, 1);
+      var e = ease(t);
+      sd.box({ x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e, w: a.w + (b.w - a.w) * e, h: a.h + (b.h - a.h) * e });
+      if (t < 1) requestAnimationFrame(frame);
+      else done();
+    }
+    requestAnimationFrame(frame);
+  }
+
+  // The view zooms into the node, then the detail level grows from the
+  // node box to the full view.
+  function down(path, id) {
+    var n = zoomNode(id);
+    if (still.matches || !n) return finish(path);
+    glide(sd.box(), around(n.getBBox()), 150, function () {
+      var r = n.getBoundingClientRect();
+      var v = view.getBoundingClientRect();
+      put(path);
+      var el = sd.svg();
+      el.style.transformOrigin = "0 0";
+      el.style.transform =
+        "translate(" + (r.left - v.left) + "px," + (r.top - v.top) + "px) scale(" + r.width / v.width + "," + r.height / v.height + ")";
+      el.style.opacity = "0.2";
+      el.getBoundingClientRect();
+      el.style.transition = "transform .2s ease-out, opacity .2s ease-out";
+      el.style.transform = "";
+      el.style.opacity = "";
+      setTimeout(function () {
+        el.style.transition = el.style.transformOrigin = "";
+        finish(path);
+      }, 210);
+    });
+  }
+
+  // The parent level shows, zoomed into the node, and the view goes out.
+  function up(path, id) {
+    put(path);
+    var n = zoomNode(id);
+    if (!n) return finish(path);
+    if (still.matches) {
+      n.focus();
+      return finish(path);
+    }
+    var home = sd.home();
+    glide(around(n.getBBox()), home, 260, function () {
+      n.focus({ preventScroll: true });
+      finish(path);
+    });
+  }
+
+  function finish(path) {
+    if (cur !== path) put(path);
+    busy = false;
+    sync();
+  }
+
+  function wanted() {
+    var p = decodeURIComponent(location.hash.replace(/^#/, ""));
+    return levels[p] ? p : "";
+  }
+
+  // Goes to the level in the hash.
+  function sync() {
+    if (busy) return;
+    var to = wanted();
+    if (to === cur) return;
+    busy = true;
+    if (parentOf(to) === cur && to) down(to, to.split("/").pop());
+    else if (cur.indexOf(to ? to + "/" : "") === 0) up(to, cur.slice(to ? to.length + 1 : 0).split("/")[0]);
+    else finish(to);
+  }
+
+  function open(path) {
+    if (trail.length > 1 && trail[trail.length - 2] === path) return history.back();
+    location.hash = path ? "#" + path.split("/").map(encodeURIComponent).join("/") : "#";
+  }
+
+  view.addEventListener("click", function (e) {
+    var n = e.target.closest("[data-z]");
+    if (n && !e.target.closest("[data-sd-st]") && !sd.moved()) open(cur ? cur + "/" + n.dataset.id : n.dataset.id);
+  });
+
+  nav.addEventListener("click", function (e) {
+    var b = e.target.closest("button");
+    if (b) open(b.dataset.path);
+  });
+
+  document.addEventListener("keydown", function (e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    var n = e.target.closest && e.target.closest("[data-z]");
+    if (n && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      open(cur ? cur + "/" + n.dataset.id : n.dataset.id);
+    } else if (e.key === "Escape" && cur) open(parentOf(cur));
+  });
+
+  window.addEventListener("hashchange", function () {
+    var p = wanted();
+    if (trail.length > 1 && trail[trail.length - 2] === p) trail.pop();
+    else trail.push(p);
+    sync();
+  });
+  nav.hidden = false;
+  document.body.classList.add("sd-levels");
+  if (!location.hash && data.start) open(data.start);
+  put(wanted());
+  trail.push(cur);
+})();
+// The story player: tokens move along the edges of the active step.
+// The times in sd-data are at speed 1. A step plays once and stops.
+(function () {
+  "use strict";
+  var data = JSON.parse(document.getElementById("sd-data").textContent);
+  var stories = data.stories || [];
+  var box = document.querySelector(".sd-player");
+  if (!stories.length || !box) return;
+  var svg = document.querySelector(".sd-view svg");
+  var NS = "http://www.w3.org/2000/svg";
+  var SPEEDS = [0.5, 1, 2];
+  var STATUS = { 1: "done", 2: "in progress", 3: "planned" };
+  var still = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var pick = box.querySelector("select");
+  var playBtn = box.querySelector("[data-p=play]");
+  var speedBtn = box.querySelector("[data-p=speed]");
+  var cap = box.querySelector(".sd-cap");
+  var kick = svg.querySelector(".kk");
+  var kickText = kick ? kick.textContent : "";
+  var layer = document.createElementNS(NS, "g");
+  svg.appendChild(layer);
+
+  var si = 0, t = 0, until = null, playing = false, speed = 1, last = 0, beat = -1, shown = {}, orig = {}, active = false;
+
+  stories.forEach(function (s, k) {
+    var o = document.createElement("option");
+    o.value = k;
+    o.textContent = s.title;
+    pick.appendChild(o);
+  });
+
+  function q(v) {
+    return '"' + String(v).replace(/["\\]/g, "\\$&") + '"';
+  }
+  function edge(i) {
+    return svg.querySelectorAll("[data-i=" + q(i) + "]");
+  }
+  function route(i) {
+    var el = svg.querySelector("[data-i=" + q(i) + "] .rt");
+    return el && el.getTotalLength ? el : null;
+  }
+  function nodes(id) {
+    return svg.querySelectorAll("[data-k=node][data-id=" + q(id) + "]");
+  }
+
+  // A progress node: put the drawing of the status in place of the node.
+  // Status 0 puts back the drawing of the page.
+  function status(id, s) {
+    if (shown[id] === s) return;
+    var old = nodes(id);
+    if (!old.length) return;
+    if (!(id in orig)) {
+      orig[id] = Array.prototype.map.call(old, function (el) {
+        return el.outerHTML;
+      }).join("");
+    }
+    var html = s === 0 ? orig[id] : (data.variants[id] || [])[s === 1 ? 2 : s === 2 ? 1 : 0];
+    if (!html) return;
+    old[old.length - 1].insertAdjacentHTML("afterend", html);
+    old.forEach(function (el) {
+      el.remove();
+    });
+    shown[id] = s;
+  }
+
+  function pulse(els) {
+    els.forEach(function (el) {
+      el.classList.remove("sd-pulse");
+      void el.getBBox();
+      el.classList.add("sd-pulse");
+    });
+  }
+
+  function story() {
+    return stories[si];
+  }
+
+  // The beat at time t, or -1 in the pause at the end. In a progress
+  // story, the last beat that started.
+  function beatAt(s, t) {
+    var at = -1;
+    for (var k = 0; k < s.beats.length; k++) {
+      var b = s.beats[k];
+      if (t >= b.t && t < b.t + b.d) return k;
+      if (s.mode === "progress" && t >= b.t) at = k;
+    }
+    return at;
+  }
+
+  // A step stops 1 ms before its end, so the token stays in view.
+  function phase(b) {
+    return t < b.t ? 3 : t < b.t + b.d - 1 ? 2 : b.node.s;
+  }
+
+  function caption(s, k) {
+    if (k < 0) return "";
+    var b = s.beats[k];
+    var head = "<b>" + (k + 1) + " / " + s.beats.length + "</b> ";
+    if (b.node) return head + esc(b.node.id) + ": " + STATUS[phase(b)];
+    return head + b.moves.map(function (m) {
+      var r = edge(m.i)[0];
+      var a = r ? r.dataset.from : "", z = r ? r.dataset.to : "";
+      if (m.back) { var x = a; a = z; z = x; }
+      var text = esc(a) + (m.hollow ? " --> " : " -> ") + esc(z);
+      if (m.cap) text += " &middot; " + esc(m.cap);
+      if (m.label && m.label !== m.cap) text += " <span>[" + esc(m.label) + "]</span>";
+      return text;
+    }).join(" &amp; ");
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) {
+      return "&#" + c.charCodeAt(0) + ";";
+    });
+  }
+
+  function draw() {
+    var s = story();
+    var k = s.mode === "stream" ? 0 : beatAt(s, t);
+    layer.textContent = "";
+    svg.querySelectorAll(".sd-act").forEach(function (el) {
+      el.classList.remove("sd-act");
+    });
+    svg.classList.toggle("sd-play", active && s.mode === "steps");
+    if (!active) {
+      cap.textContent = "";
+      return;
+    }
+    if (s.mode === "progress" && active) {
+      // The done count of the kicker follows the shown statuses.
+      var m = /( \/ )(\d+)( of )/.exec(kickText), n = m ? +m[2] : 0;
+      s.beats.forEach(function (b) {
+        var p = phase(b), v = data.variants[b.node.id] || [];
+        status(b.node.id, p);
+        n += (p === 1) - (v[3] === 1);
+      });
+      if (m) kick.textContent = kickText.replace(m[0], m[1] + n + m[3]);
+    }
+    if (k !== beat) {
+      var old = s.beats[beat];
+      // The node at the end of a step pulses when the token arrives.
+      if (old && s.mode === "steps") {
+        old.moves.forEach(function (m) {
+          var r = edge(m.i)[0];
+          if (r) pulse(Array.prototype.slice.call(nodes(m.back ? r.dataset.from : r.dataset.to)));
+        });
+      }
+      if (k >= 0 && s.beats[k].node) pulse(Array.prototype.slice.call(nodes(s.beats[k].node.id)));
+      beat = k;
+    }
+    cap.innerHTML = s.mode === "stream" ? "<b>" + esc(s.title) + "</b> stream" : caption(s, k);
+    if (k < 0 || s.mode === "progress") return;
+    var b = s.beats[k];
+    b.moves.forEach(function (m) {
+      var p = route(m.i);
+      if (!p) return;
+      edge(m.i).forEach(function (el) {
+        if (s.mode === "steps") el.classList.add("sd-act");
+      });
+      var phases = s.mode === "stream" ? [t % s.total, (t + s.total / 2) % s.total] : [t - b.t];
+      var d = s.mode === "stream" ? s.total : b.d;
+      phases.forEach(function (ph) {
+        var u = still && s.mode === "steps" ? 1 : Math.min(ph / d, 1);
+        if (m.back) u = 1 - u;
+        var pt = p.getPointAtLength(u * p.getTotalLength());
+        var c = document.createElementNS(NS, "circle");
+        c.setAttribute("r", "5.5");
+        c.setAttribute("cx", pt.x);
+        c.setAttribute("cy", pt.y);
+        c.setAttribute("class", "sd-tk" + (m.hollow ? " sd-h" : ""));
+        layer.appendChild(c);
+      });
+    });
+  }
+
+  function setPlaying(on) {
+    playing = on;
+    playBtn.innerHTML = on ? "&#10074;&#10074;" : "&#9654;";
+    playBtn.setAttribute("aria-label", on ? "Pause" : "Play");
+    if (on) {
+      last = performance.now();
+      requestAnimationFrame(tick);
+    }
+  }
+
+  function tick(now) {
+    if (!playing) return;
+    var s = story();
+    t += (now - last) * speed;
+    last = now;
+    if (until !== null && t >= until) {
+      t = until;
+      until = null;
+      setPlaying(false);
+    } else if (t >= s.total) {
+      t %= s.total;
+    }
+    draw();
+    if (playing) requestAnimationFrame(tick);
+  }
+
+  // Puts each progress node back to the drawing of the page.
+  function restore() {
+    Object.keys(orig).forEach(function (id) {
+      status(id, 0);
+    });
+    if (kick) kick.textContent = kickText;
+  }
+
+  // Plays one beat and stops at its end. With reduced motion, it jumps.
+  function step(d) {
+    var s = story();
+    if (s.mode === "stream") return;
+    var k = active ? beatAt(s, t) : -1;
+    active = true;
+    if (k < 0) k = d > 0 ? -1 : s.beats.length;
+    if (until !== null && d > 0) k = beatAt(s, until - 1);
+    k = Math.min(Math.max(k + d, 0), s.beats.length - 1);
+    var b = s.beats[k];
+    until = b.t + b.d - 1;
+    if (still) {
+      t = until;
+      until = null;
+      setPlaying(false);
+      draw();
+      return;
+    }
+    t = b.t;
+    beat = k;
+    draw();
+    setPlaying(true);
+  }
+
+  function choose(k) {
+    restore();
+    si = k;
+    t = 0;
+    beat = -1;
+    until = null;
+    active = false;
+    setPlaying(false);
+    draw();
+  }
+
+  function toggle() {
+    until = null;
+    active = true;
+    setPlaying(!playing);
+  }
+
+  pick.addEventListener("change", function () {
+    choose(+pick.value);
+  });
+  box.addEventListener("click", function (e) {
+    var b = e.target.closest("button");
+    if (!b) return;
+    var act = b.getAttribute("data-p");
+    if (act === "play") toggle();
+    else if (act === "back") step(-1);
+    else if (act === "next") step(1);
+    else if (act === "speed") {
+      speed = SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length];
+      speedBtn.textContent = speed + "x";
+    }
+  });
+
+  // The capture phase runs before the viewer, so the arrow keys step the
+  // story and not the parts.
+  window.addEventListener(
+    "keydown",
+    function (e) {
+      // A detail level hides the top level, and the stories are of the top level.
+      if (e.ctrlKey || e.metaKey || e.altKey || !svg.isConnected) return;
+      var tag = e.target.tagName;
+      if (tag === "SELECT" || tag === "INPUT" || (tag === "BUTTON" && e.key === " ")) return;
+      if (e.target.closest && e.target.closest("[data-sd-st]")) return;
+      if (e.key === " ") toggle();
+      else if (e.key === "ArrowRight") step(1);
+      else if (e.key === "ArrowLeft") step(-1);
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+    },
+    true
+  );
+
+  choose(0);
+  cap.textContent = "Space plays the story. The arrow keys step.";
+})();
+</script>
+</body>
+</html>
