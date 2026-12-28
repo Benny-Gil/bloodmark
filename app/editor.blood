@@ -63,6 +63,15 @@ pub enum EditorEvent {
 @derive(Copy, Eq)
 priv enum Run { None, Typing, Erasing }
 
+@derive(Copy, Eq)
+priv enum DragUnit { Char, Word, Line }
+
+priv struct ListPrefix {
+    indent_len: u64
+    prefix_len: u64
+    next_prefix: str
+}
+
 pub struct Editor {
     priv doc: ui.doc.Document
     pub sel: ui.doc.Selection = ui.doc.Selection {}
@@ -71,6 +80,9 @@ pub struct Editor {
     pub scroll: f32 = 0.0
     pub focused: bool = false
     pub dragging: bool = false
+    priv drag_unit: DragUnit = .Char
+    priv drag_lo: u64 = 0
+    priv drag_hi: u64 = 0
     pub compose: str = ""
     /// The column that Up and Down keep.
     priv goal: Option<u64> = .None
@@ -105,6 +117,11 @@ pub fn Editor.select(mut e: Editor, anchor: u64, caret: u64) {
     e.goal = .None
 }
 
+pub fn Editor.stop_drag(mut e: Editor) {
+    e.dragging = false
+    e.drag_unit = .Char
+}
+
 /// True when the editor uses this key. Other keys stay available for shortcuts and focus.
 pub fn editor_wants(key: ui.KeyIn, mods: ui.Mods) -> bool {
     if ui.edit_key(key, mods) != .Pass { return true }
@@ -112,7 +129,7 @@ pub fn editor_wants(key: ui.KeyIn, mods: ui.Mods) -> bool {
     match key {
         .Up | .Down => true
         .Enter | .Space | .PageUp | .PageDown => !mods.cmd
-        .Tab => !mods.cmd && !mods.shift && !mods.opt
+        .Tab => !mods.cmd && !mods.opt
         _ => false
     }
 }
@@ -123,6 +140,7 @@ pub fn Editor.handle(mut e: Editor, ev: EditorEvent, grid: Grid) -> Vec<ui.doc.E
     if e.cols != grid.cols { e.relayout(grid.cols) }
     let edits: Vec<ui.doc.EditDelta> = []
     let follow = true
+    let exact_follow = false
     match ev {
         .Key { key, mods } => edits = e.key(key, mods, grid)
         .Text(text) => {
@@ -132,12 +150,37 @@ pub fn Editor.handle(mut e: Editor, ev: EditorEvent, grid: Grid) -> Vec<ui.doc.E
         .Compose(text) => e.compose = text.clone()
         .Press { x, y, clicks, extend } => {
             e.dragging = true
+            exact_follow = true
             let at = e.hit(x, y, grid)
             e.press(at, clicks, extend)
         }
         .Drag { x, y } => {
             if e.dragging {
-                e.sel.caret = e.hit(x, y, grid)
+                exact_follow = true
+                let at = e.hit(x, y, grid)
+                match e.drag_unit {
+                    .Char => e.sel.caret = at
+                    .Word => {
+                        let (wlo, whi) = e.word_span(at)
+                        if at < e.drag_lo {
+                            e.sel = ui.doc.Selection { anchor: e.drag_hi, caret: wlo }
+                        } else if at > e.drag_hi {
+                            e.sel = ui.doc.Selection { anchor: e.drag_lo, caret: whi }
+                        } else {
+                            e.sel = ui.doc.Selection { anchor: e.drag_lo, caret: e.drag_hi }
+                        }
+                    }
+                    .Line => {
+                        let (llo, lhi) = e.full_line_span(at)
+                        if at < e.drag_lo {
+                            e.sel = ui.doc.Selection { anchor: e.drag_hi, caret: llo }
+                        } else if at >= e.drag_hi {
+                            e.sel = ui.doc.Selection { anchor: e.drag_lo, caret: lhi }
+                        } else {
+                            e.sel = ui.doc.Selection { anchor: e.drag_lo, caret: e.drag_hi }
+                        }
+                    }
+                }
                 e.goal = .None
                 e.run = .None
             } else {
@@ -145,7 +188,7 @@ pub fn Editor.handle(mut e: Editor, ev: EditorEvent, grid: Grid) -> Vec<ui.doc.E
             }
         }
         .Release => {
-            e.dragging = false
+            e.stop_drag()
             follow = false
         }
         .Scroll(dy) => {
@@ -156,12 +199,14 @@ pub fn Editor.handle(mut e: Editor, ev: EditorEvent, grid: Grid) -> Vec<ui.doc.E
             e.focused = on
             if !on {
                 e.compose = ""
-                e.dragging = false
+                e.stop_drag()
             }
             follow = false
         }
     }
-    if follow { e.reveal(grid) }
+    if follow {
+        if exact_follow { e.reveal_with_margin(grid, 0.0) } else { e.reveal(grid) }
+    }
     e.clamp_scroll(grid)
     edits
 }
@@ -310,15 +355,33 @@ pub fn layout_rows(text: str, cols: u64) -> Vec<VisualRow> {
     out
 }
 
-/// Moves the view the shortest distance that shows the caret.
-pub fn Editor.reveal(mut e: Editor, grid: Grid) {
-    let top = e.row_of(e.sel.caret).to_f32() * grid.line_h
-    let room = grid.height - 2.0 * grid.text_top - grid.line_h
-    if top < e.scroll { e.scroll = top }
-    if top > e.scroll + room { e.scroll = top - room }
+priv fn reveal_margin(grid: Grid) -> f32 {
+    let raw = grid.height - 2.0 * grid.text_top - grid.line_h
+    if raw >= 3.0 * grid.line_h { grid.line_h } else { 0.0 }
 }
 
-priv fn Editor.clamp_scroll(mut e: Editor, grid: Grid) {
+priv fn Editor.reveal_with_margin(mut e: Editor, grid: Grid, margin: f32) {
+    let top = e.row_of(e.sel.caret).to_f32() * grid.line_h
+    let raw_room = grid.height - 2.0 * grid.text_top - grid.line_h
+    let room = if raw_room > 0.0 { raw_room } else { 0.0 }
+    let pad = if margin * 2.0 < room { margin } else { 0.0 }
+    if top < e.scroll + pad { e.scroll = if top > pad { top - pad } else { 0.0 } }
+    if top > e.scroll + room - pad { e.scroll = top - (room - pad) }
+    if e.scroll < 0.0 { e.scroll = 0.0 }
+}
+
+/// Moves the view the shortest distance that shows the caret with a small margin.
+pub fn Editor.reveal(mut e: Editor, grid: Grid) {
+    e.reveal_with_margin(grid, reveal_margin(grid))
+}
+
+pub fn Editor.ensure_visible(mut e: Editor, grid: Grid) {
+    if e.cols != grid.cols { e.relayout(grid.cols) }
+    e.reveal(grid)
+    e.clamp_scroll(grid)
+}
+
+pub fn Editor.clamp_scroll(mut e: Editor, grid: Grid) {
     // The last row can move up to one third of the pane from the top.
     let most = e.rows.len().to_f32() * grid.line_h + 2.0 * grid.text_top - grid.height * 0.66
     if e.scroll > most { e.scroll = most }
@@ -358,21 +421,174 @@ priv fn Editor.land(mut e: Editor, d: ui.doc.EditDelta) {
     e.relayout(e.cols)
 }
 
+priv fn Editor.word_span(e: Editor, at: u64) -> (u64, u64) {
+    let (lo, hi) = e.line_span(at)
+    let (a, b) = ui.edit_run(e.doc.text(), lo, hi - lo, at - lo)
+    (lo + a, lo + b)
+}
+
+priv fn Editor.full_line_span(e: Editor, at: u64) -> (u64, u64) {
+    let (lo, hi) = e.line_span(at)
+    let end = if hi < e.doc.len() { next_cluster(e.doc.text(), hi) } else { hi }
+    (lo, end)
+}
+
 priv fn Editor.press(mut e: Editor, at: u64, clicks: u32, extend: bool) {
-    let anchor = if extend { e.sel.anchor } else { at }
-    let caret = at
     if clicks >= 2 && !extend {
-        let (lo, hi) = e.line_span(at)
-        if clicks == 2 {
-            let (a, b) = ui.edit_run(e.doc.text(), lo, hi - lo, at - lo)
-            anchor = lo + a
-            caret = lo + b
-        } else {
-            anchor = lo
-            caret = if hi < e.doc.len() { hi + 1 } else { hi }
+        let (a, b) = if clicks == 2 { e.word_span(at) } else { e.full_line_span(at) }
+        e.drag_unit = if clicks == 2 { .Word } else { .Line }
+        e.drag_lo = a
+        e.drag_hi = b
+        e.select(a, b)
+        return
+    }
+    let anchor = if extend { e.sel.anchor } else { at }
+    e.drag_unit = .Char
+    e.drag_lo = anchor
+    e.drag_hi = at
+    e.select(anchor, at)
+}
+
+priv fn task_prefix_len(line: str, after: u64) -> Option<u64> {
+    if after + 3 <= line.len() && line.byte(after) == '[' && line.byte(after + 2) == ']' {
+        let mark = line.byte(after + 1)
+        if mark == ' ' || mark == 'x' || mark == 'X' {
+            if after + 3 < line.len() && line.byte(after + 3) == ' ' { return .Some(after + 4) }
+            if after + 3 == line.len() { return .Some(after + 3) }
         }
     }
-    e.select(anchor, caret)
+    .None
+}
+
+priv fn parse_list_prefix(line: str) -> Option<ListPrefix> {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i >= line.len() { return .None }
+    let indent = line[0..i].clone()
+    let b = line.byte(i)
+    if (b == '-' || b == '*' || b == '+') && i + 1 < line.len() && line.byte(i + 1) == ' ' {
+        let marker = line[i..i + 1].clone()
+        let after = i + 2
+        if task_prefix_len(line, after) is .Some(plen) {
+            return .Some(ListPrefix { indent_len: i, prefix_len: plen, next_prefix: "$indent$marker [ ] " })
+        }
+        return .Some(ListPrefix { indent_len: i, prefix_len: after, next_prefix: "$indent$marker " })
+    }
+    let d_end = i
+    while d_end < line.len() && d_end - i < 9 && line.byte(d_end) >= '0' && line.byte(d_end) <= '9' { d_end += 1 }
+    if d_end > i && d_end + 1 < line.len() && (line.byte(d_end) == '.' || line.byte(d_end) == ')') && line.byte(d_end + 1) == ' ' {
+        let num = (try std.num.parse_u64(line[i..d_end])).ok() ?? 0
+        let delim = line[d_end..d_end + 1].clone()
+        let after = d_end + 2
+        if task_prefix_len(line, after) is .Some(plen) {
+            return .Some(ListPrefix { indent_len: i, prefix_len: plen, next_prefix: "$indent${num + 1}$delim [ ] " })
+        }
+        return .Some(ListPrefix { indent_len: i, prefix_len: after, next_prefix: "$indent${num + 1}$delim " })
+    }
+    .None
+}
+
+priv fn Editor.smart_enter(mut e: Editor, shift: bool) -> Vec<ui.doc.EditDelta> {
+    if shift { return e.insert("\n", true) }
+    let (lo, hi) = e.range()
+    if lo != hi { return e.insert("\n", true) }
+    let (line_lo, line_hi) = e.line_span(lo)
+    let line = e.doc.text()[line_lo..line_hi].clone()
+    let cursor_in_line = lo - line_lo
+    if parse_list_prefix(line) is .Some(lp) {
+        if cursor_in_line < lp.prefix_len { return e.insert("\n", true) }
+        if line[lp.prefix_len..].trim().is_empty() { return e.splice(line_lo, line_hi, "", false) }
+        return e.insert("\n${lp.next_prefix}", false)
+    }
+    e.insert("\n", true)
+}
+
+priv fn remap_indent(pos: u64, first_lo: u64, last_hi: u64, starts: Vec<u64>, collapsed: bool) -> u64 {
+    if pos < first_lo { return pos }
+    if pos > last_hi { return pos + starts.len() * 2 }
+    if !collapsed && pos == first_lo { return first_lo }
+    let k: u64 = 0
+    for s in starts {
+        if s <= pos { k += 1 }
+    }
+    pos + k * 2
+}
+
+priv fn remap_outdent(pos: u64, first_lo: u64, last_hi: u64, starts: Vec<u64>, removed: Vec<u64>, total_removed: u64) -> u64 {
+    if pos < first_lo { return pos }
+    if pos > last_hi { return pos - total_removed }
+    let j: u64 = 0
+    while j + 1 < starts.len() && starts[j + 1] <= pos { j += 1 }
+    let before: u64 = 0
+    for i in 0..j { before += removed[i] }
+    let col = pos - starts[j]
+    let drop = if col < removed[j] { col } else { removed[j] }
+    pos - before - drop
+}
+
+priv fn Editor.tab(mut e: Editor, outdent: bool) -> Vec<ui.doc.EditDelta> {
+    let (lo, hi) = e.range()
+    let text = e.doc.text().to_owned()
+    let last_probe = if hi > lo && text.byte(hi - 1) == '\n' { std.text.prev_grapheme(text, hi) } else { hi }
+    let (first_lo, first_hi) = e.line_span(lo)
+    let (last_lo, last_hi) = e.line_span(last_probe)
+    let multi_line = first_lo != last_lo
+    let full_single = lo != hi && lo == first_lo && (hi == first_hi || hi > first_hi)
+    let on_list = !multi_line && lo == hi && parse_list_prefix(text[first_lo..first_hi].clone()) is .Some(_)
+    let old_anchor = e.sel.anchor
+    let old_caret = e.sel.caret
+    let collapsed = old_anchor == old_caret
+    let chunk = text[first_lo..last_hi].clone()
+    if !outdent {
+        if !multi_line && !full_single && !on_list { return e.insert("  ", false) }
+        let starts: Vec<u64> = []
+        let rebuilt = ""
+        let pos: u64 = 0
+        loop {
+            starts.push(first_lo + pos)
+            let stop = chunk.find_from("\n", pos) ?? chunk.len()
+            rebuilt.push("  ")
+            rebuilt.push(chunk[pos..stop])
+            if stop >= chunk.len() { break }
+            rebuilt.push("\n")
+            pos = stop + 1
+        }
+        let out = e.splice(first_lo, last_hi, rebuilt, false)
+        let new_anchor = remap_indent(old_anchor, first_lo, last_hi, starts, collapsed)
+        let new_caret = remap_indent(old_caret, first_lo, last_hi, starts, collapsed)
+        e.select(new_anchor, new_caret)
+        return out
+    }
+    let starts: Vec<u64> = []
+    let removed: Vec<u64> = []
+    let total_removed: u64 = 0
+    let rebuilt = ""
+    let pos: u64 = 0
+    loop {
+        starts.push(first_lo + pos)
+        let stop = chunk.find_from("\n", pos) ?? chunk.len()
+        let drop: u64 = 0
+        if pos < stop {
+            if chunk.byte(pos) == '\t' {
+                drop = 1
+            } else {
+                if chunk.byte(pos) == ' ' { drop += 1 }
+                if drop == 1 && pos + 1 < stop && chunk.byte(pos + 1) == ' ' { drop += 1 }
+            }
+        }
+        removed.push(drop)
+        total_removed += drop
+        rebuilt.push(chunk[pos + drop..stop])
+        if stop >= chunk.len() { break }
+        rebuilt.push("\n")
+        pos = stop + 1
+    }
+    if total_removed == 0 { return [] }
+    let out = e.splice(first_lo, last_hi, rebuilt, false)
+    let new_anchor = remap_outdent(old_anchor, first_lo, last_hi, starts, removed, total_removed)
+    let new_caret = remap_outdent(old_caret, first_lo, last_hi, starts, removed, total_removed)
+    e.select(new_anchor, new_caret)
+    out
 }
 
 priv fn Editor.key(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, grid: Grid) -> Vec<ui.doc.EditDelta> {
@@ -406,13 +622,33 @@ priv fn Editor.key(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, grid: Grid) -> V
         .Redo => return e.redo()
         .Copy | .Cut | .Paste => {}
         .Pass => match key {
-            .Enter => return e.insert("\n", true)
+            .Enter => return e.smart_enter(mods.shift)
             .Space => return e.insert(" ", true)
-            .Tab => return e.insert("  ", false)
+            .Tab => return e.tab(mods.shift)
             .Up | .Down => {
                 let down = key is .Down
                 if mods.cmd {
                     e.move_to(if down { e.doc.len() } else { 0 }, mods.shift)
+                } else if mods.opt {
+                    let (lo, hi) = e.line_span(e.sel.caret)
+                    let to = if down {
+                        if e.sel.caret < hi {
+                            hi
+                        } else if hi < e.doc.len() {
+                            let next_at = next_cluster(e.doc.text(), hi)
+                            e.line_span(next_at).1
+                        } else {
+                            e.doc.len()
+                        }
+                    } else if e.sel.caret > lo {
+                        lo
+                    } else if lo > 0 {
+                        let prev_at = std.text.prev_grapheme(e.doc.text(), lo)
+                        e.line_span(prev_at).0
+                    } else {
+                        0
+                    }
+                    e.move_to(to, mods.shift)
                 } else {
                     e.vertical(1, down, mods.shift)
                 }

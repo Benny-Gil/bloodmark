@@ -315,10 +315,11 @@ priv fn piece_style(ink: Ink, p: Place, spec: TextSpec) -> ui.Style {
     let pad = badge_pad(ink.tone, p.ui_scale)
     ui.Style {
         color: .Some(ink_color(ink, k, spec.color))
+        hover_color: if ink.tone is .Link | .Missing { .Some(if ink.tone is .Link { wash(k.link, k.text, 0.14) } else { k.link }) } else { .None }
         font: ink_font(ink, spec)
         // A button without a fill gets a default one.
         bg: if ink.mark { .Some(k.mark) } else { .Some(p.bg) }
-        radius: 2.0 * p.ui_scale
+        radius: 3.0 * p.ui_scale
         pad: ui.Insets.xy(pad, 0.0)
         hover_bg: if ink.tone is .Link | .Missing { .Some(wash(p.bg, k.link, 0.14)) } else { .None }
     }

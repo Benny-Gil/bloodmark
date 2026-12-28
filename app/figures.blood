@@ -169,7 +169,7 @@ pub fn draw_failure(mut v: ui.View<Msg>, p: Place, title: str, detail: str, src:
     }
 }
 
-pub fn draw_code(s: Shell, mut v: ui.View<Msg>, p: Place, lang: str, code: str, width: f32) {
+pub fn draw_code(s: Shell, mut v: ui.View<Msg>, p: Place, at: u64, lang: str, code: str, width: f32) {
     let k: view Look = p.look
     let us = p.ui_scale
     let ts = p.text_scale
@@ -179,10 +179,41 @@ pub fn draw_code(s: Shell, mut v: ui.View<Msg>, p: Place, lang: str, code: str, 
     let cell = v.measure_text("0", font)
     let fit = ((width - 28.0 * us) / (if cell > 1.0 { cell } else { 8.0 })).to_u64()
     let cols: u64 = if fit < 8 { 8 } else { fit }
-    let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.text, 0.05)), radius: 8.0 * us, border: .Some(k.border), border_w: 1.0 })
-    v.col("code", ui.Box { w: .Fixed(width), gap: 4.0 * us, pad: ui.Insets.xy(14.0 * us, 10.0 * us), style: card }) { mut v =>
-        if !lang.is_empty() {
-            v.text("lang", lang, v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(11.0 * us, ui.FACE_MEDIUM) }))
+    let card_bg = wash(p.bg, k.text, 0.05)
+    let card = v.style(ui.Style { bg: .Some(card_bg), radius: 8.0 * us, border: .Some(k.border), border_w: 1.0 })
+    v.col("code", ui.Box { w: .Fixed(width), gap: 6.0 * us, pad: ui.Insets.xy(14.0 * us, 10.0 * us), style: card }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(22.0 * us), gap: 8.0 * us, align: .Center }) { mut v =>
+            v.row("lang_wrap", ui.Box { style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                if !lang.is_empty() {
+                    v.text("lang", lang, v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(11.0 * us, ui.FACE_MEDIUM) }))
+                }
+            }
+            let copied = s.is_code_copied(p.rel, at)
+            let btn_bg = if copied { wash(card_bg, k.accent, 0.14) } else { wash(card_bg, k.text, 0.04) }
+            let btn_hover = if copied { wash(card_bg, k.accent, 0.20) } else { k.hover_on(btn_bg) }
+            let btn_press = if copied { wash(card_bg, k.accent, 0.26) } else { k.press_on(btn_bg) }
+            let btn_border = if copied { wash(k.border, k.accent, 0.45) } else { k.border }
+            let btn_hover_border = if copied { k.accent } else { k.hover_border() }
+            let copy_style = v.style(ui.Style {
+                bg: .Some(btn_bg)
+                hover_bg: .Some(btn_hover)
+                pressed_bg: .Some(btn_press)
+                border: .Some(btn_border)
+                hover_border: .Some(btn_hover_border)
+                border_w: 1.0
+                radius: 5.0 * us
+            })
+            v.row("copy", ui.Box { w: .Hug, h: .Fixed(22.0 * us), gap: 4.0 * us, align: .Center, justify: .Center, pad: ui.Insets.xy(7.0 * us, 0.0), style: copy_style }) { mut v =>
+                v.on_click(.CopyCode { rel: p.rel.clone(), at, code: code.clone() })
+                v.system_symbol("icon", if copied { "checkmark" } else { "doc.on.doc" }, 12.0 * us, 10.0 * us, 2, .Color { color: if copied { k.accent } else { k.muted } })
+                v.text("label", if copied { "Copied" } else { "Copy" }, v.style(ui.Style {
+                    color: .Some(if copied { k.accent } else { k.muted })
+                    hover_color: .Some(if copied { k.accent } else { k.text })
+                    inherit_hover: true
+                    font: ui.Font.sized(11.0 * us, ui.FACE_MEDIUM)
+                }))
+            }
+            v.describe(0, if copied { "Copied code block" } else { "Copy code block" })
         }
         let .Some(lines) = s.ready.code.get_view(code_key(lang, code)) else { return }
         let count: u64 = 0

@@ -85,7 +85,7 @@ priv fn draw_block(s: Shell, mut v: ui.View<Msg>, p: Place, b: bm.doc.Block, wid
         .Callout(c) => draw_callout(s, mut v, p, b.span.start, c, width)
         .List(list) => draw_list(s, mut v, p, list, width)
         .Table(t) => draw_table(s, mut v, p, t, width)
-        .CodeBlock { lang, code } => draw_code(s, mut v, p, lang, code, width)
+        .CodeBlock { lang, code } => draw_code(s, mut v, p, b.span.start, lang, code, width)
         .MermaidBlock(src) => draw_mermaid(s, mut v, p, src, width)
         .MathBlock(tex) => {
             if s.ready.math.get_view(math_key(tex, true)) is .Some(.Failed { message, .. }) {
@@ -132,7 +132,7 @@ priv fn draw_properties(s: Shell, mut v: ui.View<Msg>, p: Place, fm: bm.doc.Fron
     let key_w = 110.0 * us
     let val_w = if width > 150.0 * us { width - 150.0 * us } else { 40.0 }
     v.col("properties", ui.Box { w: .Fixed(width), gap: 4.0 * us, pad: ui.Insets.xy(14.0 * us, 8.0 * us), style: card }) { mut v =>
-        v.row("head", ui.Box { h: .Fixed(24.0 * us), gap: 6.0 * us, align: .Center, style: v.style(ui.Style { hover_bg: .Some(wash(inner, k.text, 0.06)), radius: 4.0 * us }) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(24.0 * us), gap: 6.0 * us, align: .Center, pad: ui.Insets.xy(4.0 * us, 0.0), style: v.style(ui.Style { bg: .Some(inner), hover_bg: .Some(k.hover_on(inner)), pressed_bg: .Some(k.press_on(inner)), radius: 4.0 * us }) }) { mut v =>
             v.on_click(.ToggleProperties)
             v.system_symbol("arrow", if s.properties_open { "chevron.down" } else { "chevron.right" }, 14.0 * us, 10.0 * us, 2, .Color { color: k.muted })
             v.text("title", "Properties", v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(12.5 * us, ui.FACE_SEMIBOLD) }))
@@ -186,11 +186,18 @@ priv fn draw_callout(s: Shell, mut v: ui.View<Msg>, p: Place, at: u64, c: bm.doc
     let text_w = width - bar_w - 2.0 * pad_x
     v.col("callout", ui.Box { w: .Fixed(width), pad: ui.Insets { left: bar_w }, style: bar }) { mut v =>
         v.col("card", ui.Box { w: .Fixed(width - bar_w), gap: 8.0 * us, pad: ui.Insets.xy(pad_x, 10.0 * us), style: inner }) { mut v =>
-            v.row("head", ui.Box { w: .Fixed(text_w), gap: 8.0 * us, align: .Center, style: v.style(ui.Style { hover_bg: if c.foldable { .Some(wash(fill, tone, 0.08)) } else { .None }, radius: 4.0 * us }) }) { mut v =>
+            let head_pad = if c.foldable { ui.Insets.xy(4.0 * us, 2.0 * us) } else { ui.Insets.zero() }
+            let head_style = v.style(ui.Style {
+                bg: .Some(fill)
+                hover_bg: if c.foldable { .Some(wash(fill, tone, 0.14)) } else { .None }
+                pressed_bg: if c.foldable { .Some(wash(fill, tone, 0.20)) } else { .None }
+                radius: 4.0 * us
+            })
+            v.row("head", ui.Box { w: .Fixed(text_w), gap: 8.0 * us, align: .Center, pad: head_pad, style: head_style }) { mut v =>
                 if c.foldable { v.on_click(.ToggleFold { rel: p.rel.clone(), at, open: !open }) }
                 v.system_symbol("icon", symbol, 18.0 * ts, 14.0 * ts, 2, .Color { color: tone })
                 let spec = TextSpec { size: 14.5 * ts, face: ui.FACE_SEMIBOLD, color: tone, lead: 1.4 }
-                let title_w = text_w - 26.0 * ts - (if c.foldable { 24.0 * ts } else { 0.0 })
+                let title_w = text_w - 26.0 * ts - (if c.foldable { 24.0 * ts + 8.0 * us } else { 0.0 })
                 if c.title.is_empty() {
                     draw_bits(s, mut v, p.on(fill), "title", [Bit { text: capitalize(c.kind), ink: Ink {} }], spec, title_w)
                 } else {
@@ -254,8 +261,9 @@ priv fn draw_checkbox(mut v: ui.View<Msg>, p: Place, task: bm.doc.TaskItem) {
     let ts = p.text_scale
     let style = v.style(ui.Style {
         bg: .Some(if task.checked { k.accent } else { p.bg })
+        hover_bg: if p.live { .Some(if task.checked { wash(k.accent, k.text, 0.14) } else { wash(p.bg, k.accent, 0.14) }) } else { .None }
         border: .Some(if task.checked { k.accent } else { k.faint })
-        hover_border: if p.live { .Some(k.accent) } else { .None }
+        hover_border: if p.live { .Some(if task.checked { wash(k.accent, k.text, 0.14) } else { k.accent }) } else { .None }
         border_w: 1.5
         radius: 4.0 * ts
     })
@@ -365,7 +373,16 @@ priv fn draw_embedded_note(s: Shell, mut v: ui.View<Msg>, p: Place, link: bm.doc
     let pad_x = 16.0 * us
     let text_w = width - 2.0 * pad_x
     v.col("embed", ui.Box { w: .Fixed(width), gap: 10.0 * us, pad: ui.Insets.xy(pad_x, 10.0 * us), style: card }) { mut v =>
-        v.button_styled("open", "${link_label(link)} ↗", v.style(ui.Style { bg: .Some(p.bg), color: .Some(k.muted), hover_color: .Some(k.link), pad: ui.Insets.zero(), font: ui.Font.sized(12.5 * us, ui.FACE_MEDIUM) }), go.clone())
+        v.button_styled("open", "${link_label(link)} ↗", v.style(ui.Style {
+            bg: .Some(p.bg)
+            hover_bg: .Some(wash(p.bg, k.link, 0.10))
+            pressed_bg: .Some(wash(p.bg, k.link, 0.16))
+            color: .Some(k.muted)
+            hover_color: .Some(k.link)
+            radius: 4.0 * us
+            pad: ui.Insets.xy(4.0 * us, 2.0 * us)
+            font: ui.Font.sized(12.5 * us, ui.FACE_MEDIUM)
+        }), go.clone())
         if s.ready.notes.get_view(p.rel) is .Some(.Some(doc)) {
             let (from, to) = section(doc, link.heading)
             v.col("body", ui.Box { w: .Fixed(text_w), gap: 12.0 * us }) { mut v =>
@@ -401,7 +418,15 @@ priv fn draw_file_card(mut v: ui.View<Msg>, p: Place, symbol: str, title: str, d
     let us = p.ui_scale
     let ts = p.text_scale
     let clickable = act.is_some()
-    let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.text, 0.04)), hover_bg: if clickable { .Some(wash(p.bg, k.text, 0.08)) } else { .None }, radius: 8.0 * us, border: .Some(k.border), border_w: 1.0 })
+    let base = wash(p.bg, k.text, 0.04)
+    let card = v.style(ui.Style {
+        bg: .Some(base)
+        hover_bg: if clickable { .Some(k.hover_on(base)) } else { .None }
+        border: .Some(k.border)
+        hover_border: if clickable { .Some(k.hover_border()) } else { .None }
+        border_w: 1.0
+        radius: 8.0 * us
+    })
     v.row("file", ui.Box { w: .Fixed(width), gap: 12.0 * us, align: .Center, pad: ui.Insets.xy(14.0 * us, 10.0 * us), style: card }) { mut v =>
         if act is .Some(msg) { v.on_click(msg.clone()) }
         v.system_symbol("icon", symbol, 22.0 * us, 17.0 * us, 1, .Color { color: k.muted })

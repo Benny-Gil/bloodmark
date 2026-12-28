@@ -24,6 +24,8 @@ pub enum Msg {
     ToggleTask(u64)
     ToggleFold { rel: str, at: u64, open: bool }
     ToggleProperties
+    CopyCode { rel: str, at: u64, code: str }
+    ClearCopied(u64)
     Edit { event: EditorEvent, grid: Grid }
     EditorTextHover(bool)
     EditorRelease { in_text: bool }
@@ -109,6 +111,13 @@ pub struct Fold {
     pub open: bool
 }
 
+/// Identifies the code block that most recently showed `Copied` feedback.
+@derive(Eq, Show)
+pub struct CopiedCode {
+    pub rel: str
+    pub at: u64
+}
+
 pub struct Shell {
     pub mode: Mode = .Split
     pub dark: bool = true
@@ -150,7 +159,11 @@ pub struct Shell {
     priv sidebar_grab: f32 = 0.0
     pub editor_text_hovered: bool = false
     pub viewport_w: f32 = 1280.0
+    pub copied_code: Option<CopiedCode> = .None
+    pub copy_seq: u64 = 0
 }
+
+pub const COPY_FEEDBACK_MS: i64 = 1600
 
 pub const DEFAULT_FONT_SIZE: u64 = 15
 pub const MIN_FONT_SIZE: u64 = 11
@@ -309,6 +322,10 @@ pub fn Shell.is_open(s: Shell, rel: str, at: u64, default_open: bool) -> bool {
     default_open
 }
 
+pub fn Shell.is_code_copied(s: Shell, rel: str, at: u64) -> bool {
+    s.copied_code is .Some(c) && c.rel == rel && c.at == at
+}
+
 /// Shows a parsed document in the preview.
 pub fn Shell.show_doc(mut s: Shell, move doc: bm.doc.Doc) needs { std.sys.Fs } {
     s.doc = move doc
@@ -359,14 +376,26 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             s.folds.push(Fold { rel, at, open })
         }
         .ToggleProperties => s.properties_open = !s.properties_open
+        .CopyCode { rel, at, code } => {
+            if Desk.write_clipboard(code) {
+                s.copy_seq += 1
+                s.copied_code = .Some(CopiedCode { rel, at })
+                cmds.after(std.time.millis(COPY_FEEDBACK_MS), .ClearCopied(s.copy_seq))
+            } else {
+                s.status = "Bloodmark could not write to the clipboard."
+            }
+        }
+        .ClearCopied(seq) => {
+            if seq == s.copy_seq { s.copied_code = .None }
+        }
         .Edit { event, grid } => s.edit(event, grid, mut cmds)
         .EditorTextHover(on) => s.editor_text_hovered = on
         .EditorRelease { in_text } => {
-            s.note.editor.dragging = false
+            s.note.editor.stop_drag()
             s.editor_text_hovered = in_text
         }
         .EditorLeave => {
-            s.note.editor.dragging = false
+            s.note.editor.stop_drag()
             s.editor_text_hovered = false
         }
         .WindowResize(w) => {
@@ -381,7 +410,7 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             s.split_hovered = true
             s.split_grab = grab
             s.resizing_sidebar = false
-            s.note.editor.dragging = false
+            s.note.editor.stop_drag()
         }
         .SplitMove { ptr_x, panes_x, panes_w } => {
             if !s.resizing_split { return }
@@ -419,7 +448,7 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             s.sidebar_hovered = true
             s.sidebar_grab = grab
             s.resizing_split = false
-            s.note.editor.dragging = false
+            s.note.editor.stop_drag()
         }
         .SidebarMove { ptr_x, win_w } => {
             if !s.resizing_sidebar { return }
@@ -661,6 +690,9 @@ priv fn Shell.edited(mut s: Shell, edits: Vec<ui.doc.EditDelta>, mut cmds: ui.Cm
         for f in mut s.folds {
             if f.rel == s.note.rel { f.at = ui.doc.map_offset(f.at, d) }
         }
+        if s.copied_code is .Some(c) && c.rel == s.note.rel {
+            s.copied_code = .Some(CopiedCode { rel: c.rel.clone(), at: ui.doc.map_offset(c.at, d) })
+        }
     }
     s.status = ""
     s.note.check()
@@ -677,14 +709,14 @@ priv fn Shell.edit(mut s: Shell, event: EditorEvent, grid: Grid, mut cmds: ui.Cm
             // Do not delete the selection when the clipboard did not take it.
             if text.is_empty() || !Desk.write_clipboard(text) || chord is .Copy { return }
             let edits = s.note.editor.insert("", false)
-            s.note.editor.reveal(grid)
+            s.note.editor.ensure_visible(grid)
             s.edited(edits, mut cmds)
             return
         }
         if chord is .Paste {
             let .Some(text) = Desk.read_clipboard() else { return }
             let edits = s.note.editor.insert(text, false)
-            s.note.editor.reveal(grid)
+            s.note.editor.ensure_visible(grid)
             s.edited(edits, mut cmds)
             return
         }
@@ -708,7 +740,7 @@ pub fn Shell.open(mut s: Shell, rel: str) -> bool needs { std.sys.Fs } {
         s.status = "Bloodmark opens Markdown notes only: $rel"
         return false
     }
-    s.note.editor.dragging = false
+    s.note.editor.stop_drag()
     if s.note.dirty && s.can_autosave() { let _ = s.autosave_now() }
     s.edit_seq += 1
     s.autosave_pending = false
@@ -725,7 +757,7 @@ pub fn Shell.open(mut s: Shell, rel: str) -> bool needs { std.sys.Fs } {
     }
     match move next {
         .Some(note) => {
-            note.editor.dragging = false
+            note.editor.stop_drag()
             let old = std.mem.replace(mut s.note, move note)
             if old.dirty && !old.rel.is_empty() { s.parked.push(move old) }
             s.status = ""
@@ -1039,6 +1071,8 @@ priv fn Shell.open_vault(mut s: Shell, raw: str) -> bool needs { std.sys.Fs, Des
             s.ready = Prepared {}
             s.edit_seq += 1
             s.autosave_pending = false
+            s.copied_code = .None
+            s.copy_seq += 1
             s.note = Note.new("", "")
             s.status = ""
             if first is .Some(rel) {

@@ -71,6 +71,10 @@ pub fn Look.diagram(k: Look) -> bm.diagram.DiagramTheme { if k.dark { .Dark } el
 /// A faint fill of `ink` on `under`.
 pub fn wash(under: ui.Color, ink: ui.Color, amount: f32) -> ui.Color { ui.Color.over_srgb(under, ink, amount) }
 
+pub fn Look.hover_on(k: Look, base: ui.Color) -> ui.Color { wash(base, k.text, if k.dark { 0.09 } else { 0.07 }) }
+pub fn Look.press_on(k: Look, base: ui.Color) -> ui.Color { wash(base, k.text, if k.dark { 0.16 } else { 0.13 }) }
+pub fn Look.hover_border(k: Look) -> ui.Color { wash(k.border, k.text, if k.dark { 0.22 } else { 0.20 }) }
+
 pub fn from_rgba(c: color.Rgba) -> ui.Color { ui.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
 
 /// The color and the symbol of a callout kind. Obsidian and GitHub kinds share one table.

@@ -205,6 +205,227 @@ test "the editor leaves other shortcuts alone" {
     assert !editor_wants(.Char { ch: 's' }, ui.Mods { cmd: true })
     assert !editor_wants(.Char { ch: '1' }, ui.Mods { cmd: true })
     assert !editor_wants(.Escape, PLAIN)
-    assert !editor_wants(.Tab, ui.Mods { shift: true })
+    assert editor_wants(.Tab, ui.Mods { shift: true })
+    assert !editor_wants(.Tab, ui.Mods { cmd: true })
+    assert !editor_wants(.Tab, ui.Mods { opt: true })
     assert editor_wants(.Tab, PLAIN) && editor_wants(.Char { ch: 'c' }, ui.Mods { cmd: true })
+}
+
+test "multi-click selection and drag preserve word and line granularity" {
+    let e = Editor.new("alpha world gamma\nsecond line\r\nthird")
+    let x_world = GUTTER_W + 8.0 * 8.0 + 1.0
+    let x_gamma = GUTTER_W + 13.0 * 8.0 + 1.0
+    let x_alpha = GUTTER_W + 2.0 * 8.0 + 1.0
+    let _ = e.handle(.Press { x: x_world, y: TEXT_TOP + 3.0, clicks: 2, extend: false }, GRID)
+    assert e.selected() == "world"
+    // Small pointer jitter inside the anchor word keeps the full word selected.
+    let _ = e.handle(.Drag { x: GUTTER_W + 7.0 * 8.0 + 1.0, y: TEXT_TOP + 3.0 }, GRID)
+    assert e.selected() == "world"
+    // Dragging right extends by whole words.
+    let _ = e.handle(.Drag { x: x_gamma, y: TEXT_TOP + 3.0 }, GRID)
+    assert e.selected() == "world gamma"
+    // Dragging left across the anchor word extends by whole words backward.
+    let _ = e.handle(.Drag { x: x_alpha, y: TEXT_TOP + 3.0 }, GRID)
+    assert e.selected() == "alpha world"
+    let _ = e.handle(.Release, GRID)
+    assert !e.dragging
+    let _ = e.handle(.Drag { x: x_gamma, y: TEXT_TOP + LINE_H + 3.0 }, GRID)
+    assert e.selected() == "alpha world"
+
+    // Triple-click selects an entire CRLF line and drags by whole lines.
+    let _ = e.handle(.Press { x: GUTTER_W + 16.0, y: TEXT_TOP + LINE_H + 3.0, clicks: 3, extend: false }, GRID)
+    assert e.selected() == "second line\r\n"
+    let _ = e.handle(.Drag { x: GUTTER_W + 16.0, y: TEXT_TOP + 3.0 }, GRID)
+    assert e.selected() == "alpha world gamma\nsecond line\r\n"
+    let _ = e.handle(.Drag { x: GUTTER_W + 16.0, y: TEXT_TOP + 2.0 * LINE_H + 3.0 }, GRID)
+    assert e.selected() == "second line\r\nthird"
+    let _ = e.handle(.Release, GRID)
+    assert !e.dragging
+}
+
+test "Option and Cmd navigation and word or line deletion follow macOS conventions" {
+    let e = Editor.new("one two three\nfour five")
+    let opt = ui.Mods { opt: true }
+    let opt_shift = ui.Mods { opt: true, shift: true }
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+
+    press(mut e, .Right, opt)
+    assert e.sel.caret == 3
+    press(mut e, .Right, opt_shift)
+    assert e.selected() == " two"
+    press(mut e, .Left, opt)
+    assert e.sel.caret == 4
+    press(mut e, .Right, cmd_shift)
+    assert e.selected() == "two three"
+    press(mut e, .Left, cmd)
+    assert e.sel.caret == 0
+    press(mut e, .Down, opt)
+    assert e.sel.caret == 13
+    press(mut e, .Down, opt)
+    assert e.sel.caret == 23
+    press(mut e, .Up, opt)
+    assert e.sel.caret == 14
+    press(mut e, .Up, opt)
+    assert e.sel.caret == 0
+
+    // Delete word right and left with Option+Delete / Option+Backspace.
+    press(mut e, .Delete, opt)
+    assert e.text() == " two three\nfour five"
+    press(mut e, .End, PLAIN)
+    press(mut e, .Backspace, opt)
+    assert e.text() == " two \nfour five"
+
+    // Cmd+Backspace deletes to line start, then joins previous line when already at start.
+    e.select(e.text().len(), e.text().len())
+    press(mut e, .Backspace, cmd)
+    assert e.text() == " two \n"
+    press(mut e, .Backspace, cmd)
+    assert e.text() == " two "
+
+    // Cmd+Delete deletes to line end.
+    e.select(0, 0)
+    press(mut e, .Delete, cmd)
+    assert e.text() == ""
+
+    // PageUp / PageDown and Cmd+Shift+Up/Down.
+    let many = ""
+    for i in 0..30 { many.push("row $i\n") }
+    let e2 = Editor.new(many)
+    press(mut e2, .PageDown)
+    assert e2.row_of(e2.sel.caret) == 8
+    press(mut e2, .PageDown, ui.Mods { shift: true })
+    assert e2.row_of(e2.sel.caret) == 16 && !e2.selected().is_empty()
+    press(mut e2, .PageUp)
+    assert e2.row_of(e2.sel.caret) == 8
+    press(mut e2, .Down, cmd_shift)
+    assert e2.sel.caret == e2.text().len()
+    press(mut e2, .Up, cmd_shift)
+    assert e2.sel.caret == 0
+}
+
+test "Tab and Shift+Tab indent and outdent single, list, and multi-line selections" {
+    // Plain single-line insertion stays intact.
+    let e = Editor.new("hello")
+    e.select(2, 2)
+    press(mut e, .Tab)
+    assert e.text() == "he  llo" && e.sel.caret == 4
+
+    // Single-line list and task indent/outdent keep caret aligned on item text.
+    let l = Editor.new("- item")
+    l.select(6, 6)
+    press(mut l, .Tab)
+    assert l.text() == "  - item" && l.sel.caret == 8
+    press(mut l, .Tab, ui.Mods { shift: true })
+    assert l.text() == "- item" && l.sel.caret == 6
+    let undo_before = l.undo_steps.len()
+    press(mut l, .Tab, ui.Mods { shift: true })
+    assert l.text() == "- item" && l.undo_steps.len() == undo_before
+
+    let tk = Editor.new("- [ ] task")
+    tk.select(3, 3)
+    press(mut tk, .Tab)
+    assert tk.text() == "  - [ ] task" && tk.sel.caret == 5
+
+    // Outdent strips a leading tab too.
+    let tb = Editor.new("\tindented")
+    tb.select(4, 4)
+    press(mut tb, .Tab, ui.Mods { shift: true })
+    assert tb.text() == "indented" && tb.sel.caret == 3
+
+    // Multi-line Tab and Shift+Tab operate as single undo steps.
+    let m = Editor.new("one\ntwo\nthree")
+    m.select(0, m.text().len())
+    press(mut m, .Tab)
+    assert m.text() == "  one\n  two\n  three"
+    press(mut m, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert m.text() == "one\ntwo\nthree"
+
+    // Trailing newline from triple-click does not indent the next line.
+    let t = Editor.new("one\ntwo")
+    t.select(0, 4)
+    press(mut t, .Tab)
+    assert t.text() == "  one\ntwo"
+
+    let o = Editor.new("  one\n two\n\tthree")
+    o.select(0, o.text().len())
+    press(mut o, .Tab, ui.Mods { shift: true })
+    assert o.text() == "one\ntwo\nthree"
+    press(mut o, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert o.text() == "  one\n two\n\tthree"
+}
+
+test "smart Enter continues Markdown lists and tasks and clears empty prefixes" {
+    let cases = [
+        ("- item", "- item\n- ")
+        ("* item", "* item\n* ")
+        ("+ item", "+ item\n+ ")
+        ("1. first", "1. first\n2. ")
+        ("9) ninth", "9) ninth\n10) ")
+        ("- [ ] todo", "- [ ] todo\n- [ ] ")
+        ("- [x] done", "- [x] done\n- [ ] ")
+        ("  - [x] nested", "  - [x] nested\n  - [ ] ")
+    ]
+    for (src, want) in cases {
+        let e = Editor.new(src)
+        e.select(src.len(), src.len())
+        press(mut e, .Enter)
+        assert e.text() == want
+    }
+
+    for empty in ["- ", "* ", "+ ", "1. ", "- [ ] ", "  - [ ] "] {
+        let e = Editor.new(empty)
+        e.select(empty.len(), empty.len())
+        press(mut e, .Enter)
+        assert e.text() == ""
+        press(mut e, .Char { ch: 'z' }, ui.Mods { cmd: true })
+        assert e.text() == empty
+    }
+
+    // Enter before the prefix or Shift+Enter inserts a plain newline.
+    let b = Editor.new("- item")
+    b.select(0, 0)
+    press(mut b, .Enter)
+    assert b.text() == "\n- item"
+
+    let s = Editor.new("- item")
+    s.select(6, 6)
+    press(mut s, .Enter, ui.Mods { shift: true })
+    assert s.text() == "- item\n"
+}
+
+test "auto-scroll keeps caret visible with margin near top and bottom edges" {
+    let text = ""
+    for i in 0..40 { text.push("line $i\n") }
+    let e = Editor.new(text)
+    // With height=200, text_top=10, line_h=20: room=160, margin=20.
+    // Moving down to row 8 scrolls proactively so row 8 keeps one row below it.
+    for _ in 0..8 { press(mut e, .Down) }
+    assert e.row_of(e.sel.caret) == 8 && e.scroll >= 20.0
+
+    // Typing after scrolling far away snaps the viewport back to the caret with top margin.
+    let _ = e.handle(.Scroll(400.0), GRID)
+    assert e.scroll > 300.0
+    type_text(mut e, "!")
+    assert e.scroll == 140.0
+
+    // Moving back up keeps one row above the caret once above row 0.
+    press(mut e, .Down)
+    let _ = e.handle(.Scroll(160.0), GRID)
+    for _ in 0..3 { press(mut e, .Up) }
+    let top = e.row_of(e.sel.caret).to_f32() * GRID.line_h
+    assert e.scroll + GRID.line_h <= top + 0.01
+
+    // Clicking the bottom visible row does not jump scroll mid-click.
+    let e2 = Editor.new(text)
+    let _ = e2.handle(.Press { x: GUTTER_W + 8.0, y: TEXT_TOP + 8.0 * LINE_H + 2.0, clicks: 1, extend: false }, GRID)
+    let _ = e2.handle(.Release, GRID)
+    assert e2.row_of(e2.sel.caret) == 8 && e2.scroll == 0.0
+
+    // ensure_visible clamps scroll after content shrinks.
+    let e3 = Editor.new(text)
+    let _ = e3.handle(.Scroll(600.0), GRID)
+    let _ = e3.replace_text("short")
+    e3.ensure_visible(GRID)
+    assert e3.scroll == 0.0
 }
