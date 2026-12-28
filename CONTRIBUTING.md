@@ -49,6 +49,8 @@ open -a Bloodmark
 
 Useful flags: `--build` compiles `bm.app.main` first, `--binary <path>` packages an existing binary, `--output <path>` sets the destination `.app` path, and `--icon <path>` overrides the icon. Because the bundle is unsigned (no Developer ID signature or notarization), it is for local use on your own Mac.
 
+To change the app version, edit `CFBundleShortVersionString` in `macos/BloodmarkQuickLook/Info.plist`. The bundle script copies that value into the app `Info.plist`.
+
 ### Linux prerequisites (for Linux contributors)
 
 Linux support is open work and has not been wired up yet. Contributors working on Linux need a native Linux host (`x86-64-v3` or `arm64`, glibc 2.27+) with:

@@ -97,13 +97,17 @@ if [ ! -f "$ICON" ]; then
   exit 1
 fi
 
+# The extension plist holds the one version, so the app and the extension stay equal.
+APPEX_SRC="${ROOT_DIR}/macos/BloodmarkQuickLook"
+VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "${APPEX_SRC}/Info.plist")"
+
 mkdir -p "${OUTPUT_APP}/Contents/MacOS" "${OUTPUT_APP}/Contents/Resources"
 
 cp -f "$BINARY" "${OUTPUT_APP}/Contents/MacOS/bloodmark"
 chmod +x "${OUTPUT_APP}/Contents/MacOS/bloodmark"
 cp -f "$ICON" "${OUTPUT_APP}/Contents/Resources/Bloodmark.icns"
 
-cat > "${OUTPUT_APP}/Contents/Info.plist" <<'PLIST'
+cat > "${OUTPUT_APP}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -123,7 +127,7 @@ cat > "${OUTPUT_APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${VERSION}</string>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>NSHighResolutionCapable</key>
@@ -214,7 +218,6 @@ cat > "${OUTPUT_APP}/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-APPEX_SRC="${ROOT_DIR}/macos/BloodmarkQuickLook"
 APPEX_DIR="${OUTPUT_APP}/Contents/PlugIns/BloodmarkQuickLook.appex"
 TMP_QL_DIR=""
 
