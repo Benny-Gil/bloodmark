@@ -119,3 +119,46 @@ test "a flag is not saved, and a second window keeps its own change" {
         assert p.vault == .Some("/v")
     }
 }
+
+test "a file from Finder wins over the saved vault and note on a cold launch" {
+    provide { std.sys.MemFs } {
+        let r = two_vaults()?
+        let text = "last_vault=/v\nlast_note=deep/inner.md\ntheme=light\n"
+        write("/prefs.txt", text)?
+        r.s = launch(parse_args([]), Prefs.parse(text))
+        assert r.s.vault.root == "/v" && r.s.note.rel == "deep/inner.md"
+        send(mut r, .OpenPath("/w/plan.markdown"))
+        assert r.s.vault.root == "/w" && r.s.note.rel == "plan.markdown" && r.s.status.is_empty()
+        // The other settings stay.
+        assert !r.s.dark
+        r.advance_ms(PREFS_DELAY_MS.to_u64())
+        assert disk_prefs()? == Prefs { dark: .Some(false), vault: .Some("/w"), note: .Some("plan.markdown") }
+        let next = launch(parse_args([]), disk_prefs()?)
+        assert next.vault.root == "/w" && next.note.rel == "plan.markdown"
+
+        // A path that Bloodmark cannot show leaves the last note.
+        r.s = launch(parse_args([]), Prefs.parse(text))
+        send(mut r, .OpenPath("/w/gone.md"))
+        assert r.s.vault.root == "/v" && r.s.note.rel == "deep/inner.md" && r.s.status.contains("/w/gone.md")
+    }
+}
+
+test "a warm open from Finder saves the new vault and note as the last ones" {
+    provide { std.sys.MemFs } {
+        let r = two_vaults()?
+        r.cmd('f')
+        r.type_text("a")
+        send(mut r, .OpenPath("/w/a.md"))
+        assert r.s.find is .Some(f) && f.hits.len() == 1
+        r.advance_ms(PREFS_DELAY_MS.to_u64())
+        assert disk_prefs()?.vault == .Some("/w") && disk_prefs()?.note == .Some("a.md")
+        // A note in the open vault keeps the vault.
+        send(mut r, .OpenPath("/w/sub/deep.md"))
+        r.advance_ms(PREFS_DELAY_MS.to_u64())
+        assert disk_prefs()?.vault == .Some("/w") && disk_prefs()?.note == .Some("sub/deep.md")
+        // A quit before the timer also writes.
+        send(mut r, .OpenPath("/v/other.md"))
+        send(mut r, .RequestClose)
+        assert r.quit && disk_prefs()?.vault == .Some("/v") && disk_prefs()?.note == .Some("other.md")
+    }
+}

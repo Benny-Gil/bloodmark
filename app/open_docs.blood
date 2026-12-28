@@ -1,0 +1,19 @@
+/// The files and folders that Finder asks the app to open.
+namespace bm.app
+
+priv const MAX_PATH_BYTES: u64 = 4096
+
+pub extern service OpenDocs {
+    /// Call this before the first window opens.
+    fn listen() = "bm_open_listen"
+    fn take(mut path: [u8]) -> u64 = "bm_open_take"
+}
+
+/// The last path that arrived after the previous call.
+pub fn take_open_path() -> Option<str> needs { OpenDocs } {
+    let buf = Vec.filled<u8>(MAX_PATH_BYTES, 0)
+    let n = OpenDocs.take(mut buf)
+    if n == 0 { return .None }
+    let text: Option<str> = try std.text.from_utf8_slice(buf[..n])
+    text
+}

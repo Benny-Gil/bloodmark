@@ -19,7 +19,8 @@ pub struct Options {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host } {
+    provide { ui.WindowHost, OpenDocs, std.sys.Host } {
+        OpenDocs.listen()
         let opts = parse_args(std.os.args())
         // A render to a file must not depend on the user, and must not change the settings.
         let keep = !opts.headless
@@ -36,6 +37,14 @@ pub fn main() -> u8 {
             }
             if r.has_open_error(ui.app.MAIN) { return 2 }
             if !more { return 0 }
+            if take_open_path() is .Some(path) {
+                let now = r.window_handle(ui.app.MAIN)
+                let _ = r.send(mut s, ui.app.MAIN, .OpenPath(path)) { mut s, move msg, mut cmds =>
+                    provide { Desk.Live(now, keep) } { on(mut s, move msg, mut cmds) }
+                }
+                r.invalidate(ui.app.MAIN)
+                r.wake_now()
+            }
             if r.find_slot(ui.app.MAIN) is .Some(ix) {
                 let again = false
                 if r.take_slot(ix) is .Some(slot) {
