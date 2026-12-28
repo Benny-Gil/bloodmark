@@ -1296,6 +1296,157 @@ test "sidebar add note and add folder buttons stay visible and unclipped across 
     }
 }
 
+test "window multi-click selection, hover safety, and Shift+Tab outdent keep editor focus" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("  alpha beta\nsecond line")?
+        let .Some(ed) = r.w.rect_of(editor_id()) else { assert false; return }
+        let cell: f32 = 7.8
+        let wx = ed.x + GUTTER_W + 4.0 * cell + 1.0
+        let wy = ed.y + TEXT_TOP + 5.0
+
+        // Double-click selects "alpha" and hovering away keeps selection stable.
+        r.input(.Tick { now_ns: 600_000_000 })
+        r.input(.Move { x: wx, y: wy })
+        r.input(.Down { x: wx, y: wy })
+        r.input(.Up { x: wx, y: wy })
+        r.input(.Tick { now_ns: 700_000_000 })
+        r.input(.Down { x: wx, y: wy })
+        r.input(.Up { x: wx, y: wy })
+        assert r.s.note.editor.selected() == "alpha" && !r.s.note.editor.dragging
+        r.input(.Move { x: wx + 60.0, y: wy + LINE_H })
+        assert r.s.note.editor.selected() == "alpha"
+
+        // Triple-click selects the entire first line including newline.
+        r.input(.Tick { now_ns: 800_000_000 })
+        r.input(.Move { x: wx, y: wy })
+        r.input(.Down { x: wx, y: wy })
+        r.input(.Up { x: wx, y: wy })
+        assert r.s.note.editor.selected() == "  alpha beta\n" && !r.s.note.editor.dragging
+
+        // Shift+Tab outdents the selected line without stealing editor focus.
+        r.key(.Tab, ui.Mods { shift: true })
+        assert r.text() == "alpha beta\nsecond line" && r.s.note.editor.focused
+    }
+}
+
+priv fn hover_hint_now(mut r: Rig, id: ui.Id) -> str needs { std.sys.Fs } {
+    let .Some(at) = r.w.rect_of(id) else {
+        assert false
+        return ""
+    }
+    r.input(.Move { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 })
+    hover_hint(r.s, r.w.hovered())
+}
+
+test "status bar shows hover hints for enabled controls and dividers and resets cleanly" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("hello")?
+        let status = lower().child("main").child("status")
+        let hint_id = status.child("words").child("hint")
+        let save_id = status.child("save_state")
+        r.s.status = "Ready"
+        r.frame()
+        assert r.shows(save_id) && !r.shows(hint_id)
+
+        // Toolbar buttons show shortcut hints and temporarily hide save_state.
+        assert hover_hint_now(mut r, bar().child("sidebar")) == "Toggle sidebar (⌘B)"
+        assert r.shows(hint_id) && !r.shows(save_id)
+        assert hover_hint_now(mut r, bar().child("switch")) == "Quick switcher (⌘O)"
+        assert hover_hint_now(mut r, bar().child("open_dir")) == "Open folder (⇧⌘O)"
+        assert hover_hint_now(mut r, bar().child("modes").child("edit")) == "Edit mode (⌘1)"
+        assert hover_hint_now(mut r, bar().child("modes").child("split")) == "Split mode (⌘2)"
+        assert hover_hint_now(mut r, bar().child("modes").child("preview")) == "Preview mode (⌘3)"
+        assert hover_hint_now(mut r, bar().child("theme")) == "Switch to light theme"
+        send(mut r, .ToggleTheme)
+        assert hover_hint_now(mut r, bar().child("theme")) == "Switch to dark theme"
+        send(mut r, .ToggleTheme)
+
+        // Sidebar action buttons show hints.
+        let sb_act = lower().child("sidebar").child("new").child("actions")
+        assert hover_hint_now(mut r, sb_act.child("start")) == "New note (⌘N)"
+        assert hover_hint_now(mut r, sb_act.child("new_folder")) == "New folder (⇧⌘N)"
+
+        // Collapsed sidebar exposes toolbar New Note and New Folder hints.
+        send(mut r, .ToggleSidebar)
+        assert hover_hint_now(mut r, bar().child("new_note")) == "New note (⌘N)"
+        assert hover_hint_now(mut r, bar().child("new_folder")) == "New folder (⇧⌘N)"
+        send(mut r, .ToggleSidebar)
+
+        // Enabled zoom pills show hints; disabled pills at min/max show none.
+        assert hover_hint_now(mut r, status.child("font_ctrl").child("minus")) == "Decrease text size (⌘-)"
+        assert hover_hint_now(mut r, status.child("font_ctrl").child("value")) == "Reset text size (⌘0)"
+        assert hover_hint_now(mut r, status.child("font_ctrl").child("plus")) == "Increase text size (⌘+)"
+        assert hover_hint_now(mut r, status.child("ui_ctrl").child("minus")) == "Decrease UI scale (⌥⌘-)"
+        assert hover_hint_now(mut r, status.child("ui_ctrl").child("value")) == "Reset UI scale (⌥⌘0)"
+        assert hover_hint_now(mut r, status.child("ui_ctrl").child("plus")) == "Increase UI scale (⌥⌘+)"
+
+        r.s.font_size = MIN_FONT_SIZE
+        r.s.ui_scale_pct = MIN_UI_SCALE_PCT
+        r.frame()
+        assert hover_hint_now(mut r, status.child("font_ctrl").child("minus")).is_empty()
+        assert !r.shows(hint_id) && r.shows(save_id)
+        assert hover_hint_now(mut r, status.child("ui_ctrl").child("minus")).is_empty()
+
+        r.s.font_size = MAX_FONT_SIZE
+        r.s.ui_scale_pct = MAX_UI_SCALE_PCT
+        r.frame()
+        assert hover_hint_now(mut r, status.child("font_ctrl").child("plus")).is_empty()
+        assert hover_hint_now(mut r, status.child("ui_ctrl").child("plus")).is_empty()
+        send(mut r, .FontReset)
+        send(mut r, .UiScaleReset)
+
+        // Dividers show resize + double-click reset hint.
+        assert hover_hint_now(mut r, panes().child("divider")) == "Drag to resize · Double-click to reset"
+        assert r.shows(hint_id)
+        assert hover_hint_now(mut r, lower().child("sidebar_divider")) == "Drag to resize · Double-click to reset"
+
+        // Moving onto empty toolbar chrome resets back to save_state and preserves s.status.
+        r.input(.Move { x: 20.0, y: 20.0 })
+        assert !r.shows(hint_id) && r.shows(save_id) && r.s.status == "Ready"
+
+        // Opening a modal suppresses hover hints.
+        send(mut r, .OpenSwitcher)
+        assert hover_hint(r.s, bar().child("sidebar")).is_empty()
+        send(mut r, .CloseSwitcher)
+    }
+}
+
+test "preview code blocks expose Copy button with clipboard write and timed Copied feedback" {
+    provide { std.sys.MemFs } {
+        let note = "```rust\nfn hi() {}\n```\n\n```\nplain line\n```\n"
+        let r = open_rig(note)?
+        let rust_copy = block(r.s, 0).child("code").child("head").child("copy")
+        let plain_copy = block(r.s, 1).child("code").child("head").child("copy")
+        assert r.shows(rust_copy) && r.shows(plain_copy)
+        assert cursor_on(mut r, rust_copy) == .Pointer
+        assert cursor_on(mut r, plain_copy) == .Pointer
+
+        // First click copies exact raw Rust code and marks block 0 as copied.
+        let b0 = r.s.doc.blocks[0].span.start
+        let b1 = r.s.doc.blocks[1].span.start
+        assert r.click(rust_copy)
+        assert std.sys.Fs.read_text("/clip")? == "fn hi() {}\n"
+        assert r.s.is_code_copied("welcome.md", b0) && !r.s.is_code_copied("welcome.md", b1)
+
+        // Still copied before COPY_FEEDBACK_MS expires.
+        r.advance_ms((COPY_FEEDBACK_MS - 100).to_u64())
+        assert r.s.is_code_copied("welcome.md", b0)
+
+        // Clicking the second code block transfers Copied feedback and resets timer sequence.
+        assert r.click(plain_copy)
+        assert std.sys.Fs.read_text("/clip")? == "plain line\n"
+        assert !r.s.is_code_copied("welcome.md", b0) && r.s.is_code_copied("welcome.md", b1)
+
+        // Stale timer from first click does not clear the second block's Copied feedback.
+        r.advance_ms(200)
+        assert r.s.is_code_copied("welcome.md", b1)
+
+        // Full timer expires and restores Copy state.
+        r.advance_ms(COPY_FEEDBACK_MS.to_u64())
+        assert r.s.copied_code is .None && !r.s.is_code_copied("welcome.md", b1)
+    }
+}
+
 priv fn two_vaults() -> Rig needs { std.sys.Fs } fails { std.sys.IoError } {
     let r = open_rig("# Welcome\n")?
     std.sys.Fs.make_dir_all("/w/sub")?
