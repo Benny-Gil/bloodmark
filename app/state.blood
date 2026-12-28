@@ -25,6 +25,21 @@ pub enum Msg {
     ToggleFold { rel: str, at: u64, open: bool }
     ToggleProperties
     Edit { event: EditorEvent, grid: Grid }
+    WindowResize(f32)
+    SplitHover(bool)
+    SplitStart { grab: f32 }
+    SplitMove { ptr_x: f32, panes_x: f32, panes_w: f32 }
+    SplitEnd
+    SplitCancel
+    SplitLeave
+    ResetSplit
+    SidebarHover(bool)
+    SidebarStart { grab: f32 }
+    SidebarMove { ptr_x: f32, win_w: f32 }
+    SidebarEnd
+    SidebarCancel
+    SidebarLeave
+    ResetSidebar
     FontZoom(i64)
     FontReset
     UiScale(i64)
@@ -122,6 +137,15 @@ pub struct Shell {
     pub autosave_pending: bool = false
     pub naming_folder: bool = false
     pub open_dir: Option<str> = .None
+    pub split_ratio: f32 = DEFAULT_SPLIT_RATIO
+    pub resizing_split: bool = false
+    pub split_hovered: bool = false
+    priv split_grab: f32 = 0.0
+    pub sidebar_w: f32 = DEFAULT_SIDEBAR_W
+    pub resizing_sidebar: bool = false
+    pub sidebar_hovered: bool = false
+    priv sidebar_grab: f32 = 0.0
+    pub viewport_w: f32 = 1280.0
 }
 
 pub const DEFAULT_FONT_SIZE: u64 = 15
@@ -132,6 +156,14 @@ pub const MIN_UI_SCALE_PCT: u64 = 80
 pub const MAX_UI_SCALE_PCT: u64 = 150
 pub const UI_SCALE_STEP_PCT: u64 = 10
 pub const AUTOSAVE_DELAY_MS: i64 = 700
+pub const DEFAULT_SPLIT_RATIO: f32 = 0.5
+pub const MIN_SPLIT_RATIO: f32 = 0.2
+pub const MAX_SPLIT_RATIO: f32 = 0.8
+pub const SPLIT_DIVIDER_W: f32 = 7.0
+pub const DEFAULT_SIDEBAR_W: f32 = 240.0
+pub const MIN_SIDEBAR_W: f32 = 160.0
+pub const MAX_SIDEBAR_W: f32 = 420.0
+pub const SIDEBAR_DIVIDER_W: f32 = 7.0
 
 pub const WELCOME: str = """
 # Welcome to Bloodmark
@@ -154,6 +186,29 @@ pub fn clamp_font_size(size: u64) -> u64 {
 
 pub fn clamp_ui_scale(pct: u64) -> u64 {
     if pct < MIN_UI_SCALE_PCT { MIN_UI_SCALE_PCT } else if pct > MAX_UI_SCALE_PCT { MAX_UI_SCALE_PCT } else { pct }
+}
+
+pub fn clamp_sidebar_base(w: f32) -> f32 {
+    if w < MIN_SIDEBAR_W { MIN_SIDEBAR_W } else if w > MAX_SIDEBAR_W { MAX_SIDEBAR_W } else { w }
+}
+
+pub fn clamp_split_ratio(ratio: f32, main_w: f32, ui_scale: f32) -> f32 {
+    let r = if ratio < MIN_SPLIT_RATIO { MIN_SPLIT_RATIO } else if ratio > MAX_SPLIT_RATIO { MAX_SPLIT_RATIO } else { ratio }
+    if main_w <= SPLIT_DIVIDER_W + 2.0 { return DEFAULT_SPLIT_RATIO }
+    let usable = main_w - SPLIT_DIVIDER_W
+    let base_min = 180.0 * ui_scale
+    let min_pane = if base_min * 2.0 > usable { usable / 2.0 } else { base_min }
+    let min_r = if min_pane / usable > MIN_SPLIT_RATIO { min_pane / usable } else { MIN_SPLIT_RATIO }
+    let max_r = if 1.0 - min_pane / usable < MAX_SPLIT_RATIO { 1.0 - min_pane / usable } else { MAX_SPLIT_RATIO }
+    if min_r >= max_r { return DEFAULT_SPLIT_RATIO }
+    if r < min_r { min_r } else if r > max_r { max_r } else { r }
+}
+
+pub fn split_widths(s: Shell, main_w: f32) -> (f32, f32) {
+    let usable = if main_w > SPLIT_DIVIDER_W { main_w - SPLIT_DIVIDER_W } else { 2.0 }
+    let r = clamp_split_ratio(s.split_ratio, main_w, s.ui_scale())
+    let ed_w = usable * r
+    (ed_w, usable - ed_w)
 }
 
 priv fn clamp_u64_delta(cur: u64, delta: i64, lo: u64, hi: u64) -> u64 {
@@ -181,7 +236,36 @@ pub fn Shell.editor_mono_pt(s: Shell) -> f32 { MONO_PT * s.text_scale() }
 pub fn Shell.editor_line_h(s: Shell) -> f32 { LINE_H * s.text_scale() }
 pub fn Shell.editor_gutter_w(s: Shell) -> f32 { GUTTER_W * s.text_scale() }
 pub fn Shell.editor_text_top(s: Shell) -> f32 { TEXT_TOP * s.ui_scale() }
-pub fn Shell.diagram_width(s: Shell) -> f32 { DIAGRAM_WIDTH * s.ui_scale() }
+pub fn Shell.wants_resize_cursor(s: Shell) -> bool {
+    s.resizing_split || s.resizing_sidebar || s.split_hovered || s.sidebar_hovered
+}
+
+pub fn Shell.diagram_width(s: Shell) -> f32 {
+    let us = s.ui_scale()
+    let cap = DIAGRAM_WIDTH * us
+    if s.mode is .Edit { return cap }
+    let side = if s.sidebar { sidebar_width(s, s.viewport_w) + SIDEBAR_DIVIDER_W } else { 0.0 }
+    let main_w = if s.viewport_w > side { s.viewport_w - side } else { 320.0 }
+    let pr_w = if s.mode is .Split {
+        let (_, right) = split_widths(s, main_w)
+        right
+    } else {
+        main_w
+    }
+    let avail = pr_w - 80.0 * us
+    let min_w: f32 = 180.0
+    let clamped = if avail < min_w { min_w } else if avail > cap { cap } else { avail }
+    let step: f32 = 16.0
+    let q = ((clamped / step) + 0.5).to_u64().to_f32() * step
+    if q > cap { cap } else if q < min_w { min_w } else { q }
+}
+
+priv fn Shell.clear_resizing(mut s: Shell) {
+    s.resizing_split = false
+    s.split_hovered = false
+    s.resizing_sidebar = false
+    s.sidebar_hovered = false
+}
 
 pub fn Shell.has_vault(s: Shell) -> bool { !s.vault.root.is_empty() }
 pub fn Shell.can_autosave(s: Shell) -> bool { s.has_vault() && !s.note.rel.is_empty() && s.note.disk is .Same }
@@ -228,16 +312,26 @@ pub fn Shell.prepare(mut s: Shell) needs { std.sys.Fs } { s.ready.gather(s.doc, 
 pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Desk } {
     match move msg {
         .SetMode(mode) => {
+            s.clear_resizing()
             s.mode = mode
+            s.prepare()
             s.focus_editor(mut cmds)
         }
         .FocusEditor => s.focus_editor(mut cmds)
-        .CycleMode => s.mode = match s.mode { .Edit => .Split, .Split => .Preview, .Preview => .Edit }
+        .CycleMode => {
+            s.clear_resizing()
+            s.mode = match s.mode { .Edit => .Split, .Split => .Preview, .Preview => .Edit }
+            s.prepare()
+        }
         .ToggleTheme => {
             s.dark = !s.dark
             s.prepare()
         }
-        .ToggleSidebar => s.sidebar = !s.sidebar
+        .ToggleSidebar => {
+            s.clear_resizing()
+            s.sidebar = !s.sidebar
+            s.prepare()
+        }
         .ToggleFolder(rel) => {
             if s.closed_folders.contains(rel) { s.closed_folders.retain { x => x != rel } } else { s.closed_folders.push(rel) }
         }
@@ -258,6 +352,88 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         .ToggleProperties => s.properties_open = !s.properties_open
         .Edit { event, grid } => s.edit(event, grid, mut cmds)
+        .WindowResize(w) => {
+            if w > 0.0 && (w - s.viewport_w > 1.0 || s.viewport_w - w > 1.0) {
+                s.viewport_w = w
+                s.prepare()
+            }
+        }
+        .SplitHover(on) => s.split_hovered = on
+        .SplitStart { grab } => {
+            s.resizing_split = true
+            s.split_hovered = true
+            s.split_grab = grab
+            s.resizing_sidebar = false
+            s.note.editor.dragging = false
+        }
+        .SplitMove { ptr_x, panes_x, panes_w } => {
+            if !s.resizing_split { return }
+            if panes_x + panes_w > 0.0 { s.viewport_w = panes_x + panes_w }
+            let usable = if panes_w > SPLIT_DIVIDER_W { panes_w - SPLIT_DIVIDER_W } else { return }
+            let target_ed = (ptr_x - s.split_grab) - panes_x
+            let next = clamp_split_ratio(target_ed / usable, panes_w, s.ui_scale())
+            let old_dw = s.diagram_width()
+            s.split_ratio = next
+            if s.diagram_width() != old_dw { s.prepare() }
+        }
+        .SplitEnd => {
+            s.resizing_split = false
+            s.prepare()
+            s.focus_editor(mut cmds)
+        }
+        .SplitCancel => {
+            s.resizing_split = false
+            s.split_hovered = false
+        }
+        .SplitLeave => {
+            s.split_hovered = false
+            s.resizing_split = false
+        }
+        .ResetSplit => {
+            s.resizing_split = false
+            s.split_ratio = DEFAULT_SPLIT_RATIO
+            s.prepare()
+            s.focus_editor(mut cmds)
+        }
+        .SidebarHover(on) => s.sidebar_hovered = on
+        .SidebarStart { grab } => {
+            s.resizing_sidebar = true
+            s.sidebar_hovered = true
+            s.sidebar_grab = grab
+            s.resizing_split = false
+            s.note.editor.dragging = false
+        }
+        .SidebarMove { ptr_x, win_w } => {
+            if !s.resizing_sidebar { return }
+            if win_w > 0.0 { s.viewport_w = win_w }
+            let us = s.ui_scale()
+            let max_room = if win_w > 320.0 + SIDEBAR_DIVIDER_W { win_w - 320.0 - SIDEBAR_DIVIDER_W } else { MIN_SIDEBAR_W * us }
+            let target_px = ptr_x - s.sidebar_grab
+            let capped_px = if target_px > max_room { max_room } else { target_px }
+            let next_base = clamp_sidebar_base(if us > 0.0 { capped_px / us } else { capped_px })
+            let old_dw = s.diagram_width()
+            s.sidebar_w = next_base
+            if s.diagram_width() != old_dw { s.prepare() }
+        }
+        .SidebarEnd => {
+            s.resizing_sidebar = false
+            s.prepare()
+            s.focus_editor(mut cmds)
+        }
+        .SidebarCancel => {
+            s.resizing_sidebar = false
+            s.sidebar_hovered = false
+        }
+        .SidebarLeave => {
+            s.sidebar_hovered = false
+            s.resizing_sidebar = false
+        }
+        .ResetSidebar => {
+            s.resizing_sidebar = false
+            s.sidebar_w = DEFAULT_SIDEBAR_W
+            s.prepare()
+            s.focus_editor(mut cmds)
+        }
         .FontZoom(delta) => s.apply_font_size(clamp_u64_delta(s.font_size, delta, MIN_FONT_SIZE, MAX_FONT_SIZE))
         .FontReset => s.apply_font_size(DEFAULT_FONT_SIZE)
         .UiScale(delta) => s.apply_ui_scale(clamp_u64_delta(s.ui_scale_pct, delta, MIN_UI_SCALE_PCT, MAX_UI_SCALE_PCT))
@@ -295,6 +471,7 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             s.focus_editor(mut cmds)
         }
         .OpenSwitcher => {
+            s.clear_resizing()
             s.switcher = .Some(Switcher { hits: bm.vault.quick_switch(s.vault, "", SWITCH_LIMIT) })
             cmds.focus(switcher_field_id())
         }
@@ -338,6 +515,7 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             s.naming_folder = false
         }
         .OpenDirDialog => {
+            s.clear_resizing()
             s.open_dir = .Some(s.vault.root.clone())
             cmds.focus(open_dir_field_id())
         }
@@ -358,6 +536,7 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             }
         }
         .RequestClose => {
+            s.clear_resizing()
             if s.note.dirty && s.can_autosave() { let _ = s.autosave_now() }
             s.flush_parked()
             if s.unsaved() == 0 { cmds.quit() } else { s.closing = true }
@@ -821,6 +1000,7 @@ priv fn Shell.open_vault(mut s: Shell, raw: str) -> bool needs { std.sys.Fs, Des
             false
         }
         .Ok(vault) => {
+            s.clear_resizing()
             let first = if single_rel is .Some(r) { Option.Some(r) } else { first_note(vault) }
             s.vault = move vault
             s.parked = []

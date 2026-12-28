@@ -6,7 +6,6 @@ pub const TRAFFIC_LIGHT_INSET: f32 = 84.0
 priv const TOOLBAR_H: f32 = 52.0
 priv const STATUS_H: f32 = 30.0
 priv const BANNER_H: f32 = 44.0
-priv const SIDEBAR_W: f32 = 240.0
 priv const CMD: ui.Mods = ui.Mods { cmd: true }
 priv const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
 priv const CMD_OPT: ui.Mods = ui.Mods { cmd: true, opt: true }
@@ -27,9 +26,14 @@ pub fn toolbar_left_inset(s: Shell) -> f32 {
 }
 
 pub fn sidebar_width(s: Shell, win_w: f32) -> f32 {
-    let want = SIDEBAR_W * s.ui_scale()
-    let max_w = if win_w > 500.0 { win_w - 320.0 } else { 180.0 }
-    if want > max_w { max_w } else if want < 180.0 { 180.0 } else { want }
+    let us = s.ui_scale()
+    let want = clamp_sidebar_base(s.sidebar_w) * us
+    let min_w = MIN_SIDEBAR_W * us
+    let cap_w = MAX_SIDEBAR_W * us
+    let max_room = if win_w > 320.0 + SIDEBAR_DIVIDER_W { win_w - 320.0 - SIDEBAR_DIVIDER_W } else { min_w }
+    let hi = if cap_w < max_room { cap_w } else { max_room }
+    let lo = if min_w < hi { min_w } else { hi }
+    if want > hi { hi } else if want < lo { lo } else { want }
 }
 
 pub fn folder_label(root: str) -> str {
@@ -49,7 +53,9 @@ pub fn draw(s: Shell, mut v: ui.View<Msg>) {
     let st_h = if STATUS_H * us < 26.0 { 26.0 } else { STATUS_H * us }
     let banner = if s.note.disk is .Changed(_) { BANNER_H * us } else { 0.0 }
     let side = if s.sidebar { sidebar_width(s, width) } else { 0.0 }
-    let main_w = if width > side { width - side } else { 1.0 }
+    let side_div = if s.sidebar { SIDEBAR_DIVIDER_W } else { 0.0 }
+    let panes_x = side + side_div
+    let main_w = if width > panes_x { width - panes_x } else { 1.0 }
     let raw_pane_h = height - tb_h - st_h - banner
     let pane_h = if raw_pane_h > 40.0 { raw_pane_h } else { 40.0 }
     v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(k.bg) }) }) { mut v =>
@@ -58,14 +64,17 @@ pub fn draw(s: Shell, mut v: ui.View<Msg>) {
             draw_toolbar(s, mut v, k, width, tb_h)
             let lower_h = if height > tb_h { height - tb_h } else { 40.0 }
             v.row("lower", ui.Box { h: .Fixed(lower_h) }) { mut v =>
-                if s.sidebar { draw_sidebar(s, mut v, k, side, lower_h) }
+                if s.sidebar {
+                    draw_sidebar(s, mut v, k, side, lower_h)
+                    draw_sidebar_divider(s, mut v, k, width, lower_h)
+                }
                 v.col("main", ui.Box { w: .Fixed(main_w), h: .Fill }) { mut v =>
                     if banner > 0.0 { draw_banner(s, mut v, k, banner) }
                     v.row("panes", ui.Box { h: .Fixed(pane_h) }) { mut v =>
-                        let half = if s.mode is .Split { (main_w - 1.0) / 2.0 } else { main_w }
-                        if !(s.mode is .Preview) { draw_editor(s, mut v, k, half, pane_h) }
-                        if s.mode is .Split { v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fixed(pane_h), style: v.style(ui.Style { bg: .Some(k.border) }) }) }
-                        if !(s.mode is .Edit) { draw_preview(s, mut v, k, half) }
+                        let (ed_w, pr_w) = if s.mode is .Split { split_widths(s, main_w) } else { (main_w, main_w) }
+                        if !(s.mode is .Preview) { draw_editor(s, mut v, k, ed_w, pane_h) }
+                        if s.mode is .Split { draw_split_divider(s, mut v, k, panes_x, main_w, pane_h) }
+                        if !(s.mode is .Edit) { draw_preview(s, mut v, k, pr_w) }
                     }
                     draw_status(s, mut v, k, st_h)
                 }
@@ -74,6 +83,84 @@ pub fn draw(s: Shell, mut v: ui.View<Msg>) {
         if s.switcher is .Some(w) { draw_switcher(s, mut v, w, k, width, height) }
         if s.open_dir is .Some(path) { draw_open_dir_dialog(s, mut v, path, k, width, height) }
         if s.closing { draw_close_dialog(s, mut v, k, width, height) }
+    }
+}
+
+priv fn draw_split_divider(s: Shell, mut v: ui.View<Msg>, k: Look, panes_x: f32, main_w: f32, height: f32) {
+    let active = s.resizing_split
+    let hovered = s.split_hovered
+    let line_w: f32 = if active || hovered { 2.0 } else { 1.0 }
+    let line_color = if active { k.accent } else if hovered { wash(k.border, k.accent, 0.45) } else { k.border }
+    let left_w = (SPLIT_DIVIDER_W - line_w) / 2.0
+    let right_w = SPLIT_DIVIDER_W - line_w - left_w
+    v.row("divider", ui.Box { w: .Fixed(SPLIT_DIVIDER_W), h: .Fixed(height), style: v.style(ui.Style { bg: .Some(k.bg) }) }) { mut v =>
+        v.spacer("l", .Fixed(left_w), .Fixed(height))
+        v.rect("line", ui.Box { w: .Fixed(line_w), h: .Fixed(height), style: v.style(ui.Style { bg: .Some(line_color) }) })
+        v.spacer("r", .Fixed(right_w), .Fixed(height))
+    }
+    v.describe(0, "Resize split panes")
+    v.on_input { move ev => split_divider_reply(move ev, panes_x, main_w, active, hovered) }
+}
+
+priv fn split_divider_reply(move ev: ui.InputEvent, panes_x: f32, panes_w: f32, active: bool, hovered: bool) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            if clicks >= 2 { .Send(.ResetSplit) } else { .Send(.SplitStart { grab: ev.x }) }
+        }
+        .Move => {
+            if active {
+                .Send(.SplitMove { ptr_x: ev.rect.x + ev.x, panes_x, panes_w })
+            } else if !hovered {
+                .Send(.SplitHover(true))
+            } else {
+                .Pass
+            }
+        }
+        .Up { button } => if button is .Left && active { .Send(.SplitEnd) } else { .Pass }
+        .Cancel => if active { .Send(.SplitCancel) } else { .Pass }
+        .Leave => if active || hovered { .Send(.SplitLeave) } else { .Pass }
+        .Blur => if active { .Send(.SplitCancel) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+priv fn draw_sidebar_divider(s: Shell, mut v: ui.View<Msg>, k: Look, win_w: f32, height: f32) {
+    let active = s.resizing_sidebar
+    let hovered = s.sidebar_hovered
+    let line_w: f32 = if active || hovered { 2.0 } else { 1.0 }
+    let line_color = if active { k.accent } else if hovered { wash(k.border, k.accent, 0.45) } else { k.border }
+    let left_w = (SIDEBAR_DIVIDER_W - line_w) / 2.0
+    let right_w = SIDEBAR_DIVIDER_W - line_w - left_w
+    v.row("sidebar_divider", ui.Box { w: .Fixed(SIDEBAR_DIVIDER_W), h: .Fixed(height) }) { mut v =>
+        v.rect("l", ui.Box { w: .Fixed(left_w), h: .Fixed(height), style: v.style(ui.Style { bg: .Some(k.panel) }) })
+        v.rect("line", ui.Box { w: .Fixed(line_w), h: .Fixed(height), style: v.style(ui.Style { bg: .Some(line_color) }) })
+        v.rect("r", ui.Box { w: .Fixed(right_w), h: .Fixed(height), style: v.style(ui.Style { bg: .Some(k.bg) }) })
+    }
+    v.describe(0, "Resize sidebar")
+    v.on_input { move ev => sidebar_divider_reply(move ev, win_w, active, hovered) }
+}
+
+priv fn sidebar_divider_reply(move ev: ui.InputEvent, win_w: f32, active: bool, hovered: bool) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            if clicks >= 2 { .Send(.ResetSidebar) } else { .Send(.SidebarStart { grab: ev.x }) }
+        }
+        .Move => {
+            if active {
+                .Send(.SidebarMove { ptr_x: ev.rect.x + ev.x, win_w })
+            } else if !hovered {
+                .Send(.SidebarHover(true))
+            } else {
+                .Pass
+            }
+        }
+        .Up { button } => if button is .Left && active { .Send(.SidebarEnd) } else { .Pass }
+        .Cancel => if active { .Send(.SidebarCancel) } else { .Pass }
+        .Leave => if active || hovered { .Send(.SidebarLeave) } else { .Pass }
+        .Blur => if active { .Send(.SidebarCancel) } else { .Pass }
+        _ => .Pass
     }
 }
 

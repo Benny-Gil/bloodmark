@@ -233,6 +233,7 @@ The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `
 
 - **Traffic-light clearance:** `main.blood` configures `WindowKind.Standard` with `toolbar: .Unified {}` (native macOS unified titlebar that stashes/restores automatically in fullscreen), and `shell.blood` enforces a native-point left inset of at least `84pt` (`TRAFFIC_LIGHT_INSET`) and toolbar height of at least `48pt` even when UI scale is zoomed down.
 - **Font size & UI scale:** Content font size (`11..=28pt`, default `15pt`) uses `Cmd+=` / `Cmd+-` / `Cmd+0`, and interface scale (`80..=150%`, default `100%`) uses `Opt+Cmd+=` / `Opt+Cmd+-` / `Opt+Cmd+0`, plus clickable status bar controls (`Text` and `UI`).
+- **Resizable split & sidebar dividers:** Both the Editor/Preview divider (ratio `0.2..=0.8`, default `0.5`, minimum pane width `180pt * ui_scale`) and the sidebar divider (`160..=420pt`, default `240pt`, keeping `>= 320pt` for the main pane) provide a `7pt` pointer-captured drag target with hover/drag highlight, `PointerCursor.ResizeEW`, double-click reset to default, and dynamic Mermaid `max_width` recomputation (quantized to `16pt` steps during live drag).
 
 ### Command line
 
@@ -243,6 +244,8 @@ The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `
 | `--theme dark\|light` | The first theme. The default is `dark` |
 | `--font-size <pt>` | Initial font size (`11..=28`, default `15`) |
 | `--ui-scale <pct>` | Initial interface scale (`80..=150`, default `100`) |
+| `--split <pct>` | Initial split ratio percent (`20..=80`, default `50`) |
+| `--sidebar-width <pt>` | Initial sidebar width in base points (`160..=420`, default `240`) |
 | `--headless-render <png>` | Renders to a file without a window. The `ui` host reads this flag |
 | `--frames <n>` | The number of frames for `--headless-render` |
 

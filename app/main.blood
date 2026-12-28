@@ -10,6 +10,8 @@ priv struct Options {
     dark: bool = true
     font_size: u64 = DEFAULT_FONT_SIZE
     ui_scale_pct: u64 = DEFAULT_UI_SCALE_PCT
+    split_ratio: f32 = DEFAULT_SPLIT_RATIO
+    sidebar_w: f32 = DEFAULT_SIDEBAR_W
 }
 
 pub fn main() -> u8 {
@@ -19,8 +21,10 @@ pub fn main() -> u8 {
         s.mode = opts.mode
         s.font_size = opts.font_size
         s.ui_scale_pct = opts.ui_scale_pct
+        s.split_ratio = opts.split_ratio
+        s.sidebar_w = opts.sidebar_w
         if !opts.dark { s.dark = false }
-        if !opts.dark || opts.ui_scale_pct != DEFAULT_UI_SCALE_PCT { s.prepare() }
+        if !opts.dark || opts.ui_scale_pct != DEFAULT_UI_SCALE_PCT || opts.split_ratio != DEFAULT_SPLIT_RATIO || opts.sidebar_w != DEFAULT_SIDEBAR_W || opts.mode != .Split { s.prepare() }
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         r.font(FACE_ITALIC, "HelveticaNeue-Italic")
@@ -33,19 +37,24 @@ pub fn main() -> u8 {
             }
             if r.has_open_error(ui.app.MAIN) { return 2 }
             if !more { return 0 }
-            if s.jump is .Some(block) && r.find_slot(ui.app.MAIN) is .Some(ix) {
-                // The first turn draws the new note, and the second turn can scroll it.
-                let done = s.jump_tries > 2 || s.mode is .Edit
+            if r.find_slot(ui.app.MAIN) is .Some(ix) {
+                let need_jump = s.jump is .Some(_)
+                let want_cursor: ui.PointerCursor = if s.wants_resize_cursor() { .ResizeEW } else { .Default }
                 if r.take_slot(ix) is .Some(slot) {
-                    if scroll_to_block(mut slot.session.scene, s, block) { done = true }
+                    let _ = slot.sh.set_cursor(want_cursor)
+                    if s.jump is .Some(block) {
+                        // The first turn draws the new note, and the second turn can scroll it.
+                        let done = s.jump_tries > 2 || s.mode is .Edit
+                        if scroll_to_block(mut slot.session.scene, s, block) { done = true }
+                        s.jump_tries += 1
+                        if done {
+                            s.jump = .None
+                            s.jump_tries = 0
+                        }
+                    }
                     r.restore_slot(ix, move slot)
                 }
-                s.jump_tries += 1
-                if done {
-                    s.jump = .None
-                    s.jump_tries = 0
-                }
-                r.wake_now()
+                if need_jump { r.wake_now() }
             }
         }
     }
@@ -69,6 +78,7 @@ priv fn declare_window(s: Shell, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         capacity: 4096
     })
     sh.on_close(.RequestClose)
+    sh.on_change { info => .WindowResize(info.w) }
     // A timer at 1 ns fires one time, after the first frame.
     sh.at("start", 1, .FocusEditor)
     sh.every("poll", std.time.millis(POLL_EVERY_MS), .Poll)
@@ -96,6 +106,17 @@ priv fn parse_args(args: Vec<str>) -> Options {
             }
             "--ui-scale" => {
                 if (try std.num.parse_u64(next)).ok() is .Some(n) { out.ui_scale_pct = clamp_ui_scale(n) }
+                i += 1
+            }
+            "--split" => {
+                if (try std.num.parse_u64(next)).ok() is .Some(n) {
+                    let ratio = n.to_f32() / 100.0
+                    out.split_ratio = if ratio < MIN_SPLIT_RATIO { MIN_SPLIT_RATIO } else if ratio > MAX_SPLIT_RATIO { MAX_SPLIT_RATIO } else { ratio }
+                }
+                i += 1
+            }
+            "--sidebar-width" => {
+                if (try std.num.parse_u64(next)).ok() is .Some(n) { out.sidebar_w = clamp_sidebar_base(n.to_f32()) }
                 i += 1
             }
             _ => if !args[i].starts_with("-") && out.path is .None { out.path = .Some(args[i].clone()) }

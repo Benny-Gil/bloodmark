@@ -910,3 +910,162 @@ test "empty directory startup, nested folder creation, sidebar tree, live reload
         assert r.s.vault.root == "/picked" && r.s.status.contains("conflicted")
     }
 }
+
+test "split divider supports drag resize, clamping, Mermaid recompute, cancel, mode clear, and double-click reset" {
+    provide { std.sys.MemFs } {
+        let note = "# Diagram\n\nalpha beta gamma\n\n```mermaid\nflowchart LR\n A[Alpha] --> B[Beta] --> C[Gamma] --> D[Delta] --> E[Epsilon]\n```\n"
+        let r = open_rig(note)?
+        let div = panes().child("divider")
+        let preview_node = panes().child("preview")
+        let diag_id = block(r.s, 2).child("diagram").child("scene")
+
+        // Default is 50/50.
+        assert r.s.split_ratio == DEFAULT_SPLIT_RATIO
+        let .Some(ed0) = r.w.rect_of(editor_id()) else { assert false; return }
+        let .Some(pr0) = r.w.rect_of(preview_node) else { assert false; return }
+        assert ed0.w - pr0.w < 1.5 && pr0.w - ed0.w < 1.5
+        let .Some(diag0) = r.w.rect_of(diag_id) else { assert false; return }
+        let .Some(d0) = r.w.rect_of(div) else { assert false; return }
+
+        // Hover sets resize cursor without resizing; moving away clears hover.
+        r.input(.Move { x: d0.x + d0.w / 2.0, y: d0.y + 40.0 })
+        assert r.s.split_hovered && r.s.wants_resize_cursor() && !r.s.resizing_split
+        assert r.s.split_ratio == DEFAULT_SPLIT_RATIO
+        r.input(.Move { x: ed0.x + 40.0, y: d0.y + 40.0 })
+        assert !r.s.split_hovered && !r.s.wants_resize_cursor() && r.s.split_ratio == DEFAULT_SPLIT_RATIO
+
+        // Drag divider left to ~30/70, releasing over the editor without starting text selection.
+        let panes_x = ed0.x
+        let panes_w = ed0.w + d0.w + pr0.w
+        r.input(.Tick { now_ns: 600_000_000 })
+        r.input(.Move { x: d0.x + d0.w / 2.0, y: d0.y + 40.0 })
+        r.input(.Down { x: d0.x + d0.w / 2.0, y: d0.y + 40.0 })
+        assert r.s.resizing_split && r.s.wants_resize_cursor() && !r.s.note.editor.dragging
+        let target_x = panes_x + panes_w * 0.30
+        r.input(.Move { x: target_x, y: d0.y + 40.0 })
+        assert r.s.split_ratio < 0.35 && r.s.split_ratio > 0.25
+        r.input(.Up { x: ed0.x + 20.0, y: d0.y + 40.0 })
+        assert !r.s.resizing_split && !r.s.note.editor.dragging && r.s.note.editor.selected().is_empty()
+        let .Some(ed1) = r.w.rect_of(editor_id()) else { assert false; return }
+        assert ed1.w < ed0.w
+        assert r.w.rect_of(preview_node) is .Some(pr1) && pr1.w > pr0.w
+        assert r.w.rect_of(diag_id) is .Some(diag1) && diag1.w > diag0.w
+
+        // Subsequent hover over editor does not select text.
+        r.input(.Move { x: ed1.x + 80.0, y: ed1.y + 20.0 })
+        assert r.s.note.editor.selected().is_empty()
+
+        // Clamping at far right and far left bounds.
+        let .Some(d1) = r.w.rect_of(div) else { assert false; return }
+        r.input(.Tick { now_ns: 1_200_000_000 })
+        r.input(.Down { x: d1.x + d1.w / 2.0, y: d1.y + 40.0 })
+        r.input(.Move { x: panes_x + panes_w + 400.0, y: d1.y + 40.0 })
+        r.input(.Up { x: panes_x + panes_w + 400.0, y: d1.y + 40.0 })
+        assert r.s.split_ratio <= MAX_SPLIT_RATIO + 0.001
+        assert r.w.rect_of(preview_node) is .Some(pr_min) && pr_min.w >= 179.0
+
+        let .Some(d2) = r.w.rect_of(div) else { assert false; return }
+        r.input(.Tick { now_ns: 1_800_000_000 })
+        r.input(.Down { x: d2.x + d2.w / 2.0, y: d2.y + 40.0 })
+        r.input(.Move { x: panes_x - 200.0, y: d2.y + 40.0 })
+        r.input(.Up { x: panes_x - 200.0, y: d2.y + 40.0 })
+        assert r.s.split_ratio >= MIN_SPLIT_RATIO - 0.001
+        assert r.w.rect_of(editor_id()) is .Some(ed_min) && ed_min.w >= 179.0
+
+        // Cancel stops resize cleanly so subsequent Move has no effect.
+        let .Some(d3) = r.w.rect_of(div) else { assert false; return }
+        r.input(.Tick { now_ns: 2_400_000_000 })
+        r.input(.Down { x: d3.x + d3.w / 2.0, y: d3.y + 40.0 })
+        assert r.s.resizing_split
+        r.input(.Cancel)
+        assert !r.s.resizing_split
+        let frozen = r.s.split_ratio
+        r.input(.Move { x: panes_x + panes_w * 0.65, y: d3.y + 40.0 })
+        assert r.s.split_ratio == frozen
+
+        // Mode change clears active resize drag.
+        r.input(.Tick { now_ns: 3_000_000_000 })
+        r.input(.Down { x: d3.x + d3.w / 2.0, y: d3.y + 40.0 })
+        assert r.s.resizing_split
+        r.cmd('1')
+        assert !r.s.resizing_split && r.s.mode == .Edit
+        r.cmd('2')
+
+        // Double-click resets split to 50/50 without leaving resizing stuck.
+        let .Some(d4) = r.w.rect_of(div) else { assert false; return }
+        let cx = d4.x + d4.w / 2.0
+        let cy = d4.y + 40.0
+        r.input(.Tick { now_ns: 3_600_000_000 })
+        r.input(.Down { x: cx, y: cy })
+        r.input(.Up { x: cx, y: cy })
+        r.input(.Tick { now_ns: 3_700_000_000 })
+        r.input(.Down { x: cx, y: cy })
+        r.input(.Up { x: cx, y: cy })
+        assert r.s.split_ratio == DEFAULT_SPLIT_RATIO && !r.s.resizing_split
+    }
+}
+
+test "sidebar divider supports hover, drag clamping, traffic-light invariant, cancel, and double-click reset" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        let sdiv = lower().child("sidebar_divider")
+        let sidebar = lower().child("sidebar")
+        assert r.s.sidebar_w == DEFAULT_SIDEBAR_W
+        let .Some(sd0) = r.w.rect_of(sdiv) else { assert false; return }
+
+        // Hover toggles cursor intent without resizing.
+        r.input(.Move { x: sd0.x + sd0.w / 2.0, y: sd0.y + 50.0 })
+        assert r.s.sidebar_hovered && r.s.wants_resize_cursor() && !r.s.resizing_sidebar
+        r.input(.Move { x: sd0.x + 80.0, y: sd0.y + 50.0 })
+        assert !r.s.sidebar_hovered && !r.s.wants_resize_cursor() && r.s.sidebar_w == DEFAULT_SIDEBAR_W
+
+        // Drag wider and clamp at max.
+        r.input(.Tick { now_ns: 600_000_000 })
+        r.input(.Down { x: sd0.x + sd0.w / 2.0, y: sd0.y + 50.0 })
+        assert r.s.resizing_sidebar
+        r.input(.Move { x: 340.0, y: sd0.y + 50.0 })
+        assert r.s.sidebar_w > 320.0 && r.s.sidebar_w < 360.0
+        r.input(.Move { x: 900.0, y: sd0.y + 50.0 })
+        r.input(.Up { x: 900.0, y: sd0.y + 50.0 })
+        assert !r.s.resizing_sidebar && r.s.sidebar_w == MAX_SIDEBAR_W
+        assert r.w.rect_of(sidebar) is .Some(sb_max) && sb_max.w == MAX_SIDEBAR_W
+        assert r.w.rect_of(bar().child("sidebar")) is .Some(tb1) && tb1.x >= TRAFFIC_LIGHT_INSET
+
+        // Drag narrower and clamp at min.
+        let .Some(sd1) = r.w.rect_of(sdiv) else { assert false; return }
+        r.input(.Tick { now_ns: 1_200_000_000 })
+        r.input(.Down { x: sd1.x + sd1.w / 2.0, y: sd1.y + 50.0 })
+        r.input(.Move { x: 40.0, y: sd1.y + 50.0 })
+        r.input(.Up { x: 40.0, y: sd1.y + 50.0 })
+        assert !r.s.resizing_sidebar && r.s.sidebar_w == MIN_SIDEBAR_W
+        assert r.w.rect_of(sidebar) is .Some(sb_min) && sb_min.w == MIN_SIDEBAR_W
+        assert r.w.rect_of(bar().child("sidebar")) is .Some(tb2) && tb2.x >= TRAFFIC_LIGHT_INSET
+
+        // Traffic-light invariant holds even when zoomed out at min sidebar width.
+        r.s.ui_scale_pct = 80
+        r.frame()
+        assert r.w.rect_of(bar().child("sidebar")) is .Some(tb3) && tb3.x >= TRAFFIC_LIGHT_INSET
+        r.s.ui_scale_pct = 100
+        r.frame()
+
+        // Cancel stops sidebar resize cleanly.
+        let .Some(sd2) = r.w.rect_of(sdiv) else { assert false; return }
+        r.input(.Tick { now_ns: 1_800_000_000 })
+        r.input(.Down { x: sd2.x + sd2.w / 2.0, y: sd2.y + 50.0 })
+        r.input(.Cancel)
+        assert !r.s.resizing_sidebar
+        r.input(.Move { x: 350.0, y: sd2.y + 50.0 })
+        assert r.s.sidebar_w == MIN_SIDEBAR_W
+
+        // Double-click resets sidebar width to default.
+        let cx = sd2.x + sd2.w / 2.0
+        let cy = sd2.y + 50.0
+        r.input(.Tick { now_ns: 2_400_000_000 })
+        r.input(.Down { x: cx, y: cy })
+        r.input(.Up { x: cx, y: cy })
+        r.input(.Tick { now_ns: 2_500_000_000 })
+        r.input(.Down { x: cx, y: cy })
+        r.input(.Up { x: cx, y: cy })
+        assert r.s.sidebar_w == DEFAULT_SIDEBAR_W && !r.s.resizing_sidebar
+    }
+}
