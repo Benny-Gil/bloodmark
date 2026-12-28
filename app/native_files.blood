@@ -1,0 +1,46 @@
+/// The native half of the file actions, and the right clicks that `ui` does not report.
+namespace bm.app
+
+priv const MAX_REASON_BYTES: u64 = 1024
+
+pub extern service NativeFiles {
+    fn rename(from: [u8], to: [u8], mut why: [u8]) -> i64 = "bm_file_rename"
+    fn trash(path: [u8], mut why: [u8]) -> i64 = "bm_file_trash"
+}
+
+pub extern service ContextClicks {
+    /// Call this one time, before the first window opens.
+    fn listen() = "bm_click_listen"
+    fn take(mut at: [f32]) -> u64 = "bm_click_take"
+}
+
+@derive(Eq, Show)
+pub enum FileOutcome {
+    Done
+    /// Another file has the new name. Nothing changed.
+    Exists
+    /// The reason from the system.
+    Failed(str)
+}
+
+pub fn native_rename(from: str, to: str) -> FileOutcome needs { NativeFiles } {
+    let why = Vec.filled<u8>(MAX_REASON_BYTES, 0)
+    outcome(NativeFiles.rename(std.bytes.of_str(from), std.bytes.of_str(to), mut why), why)
+}
+
+pub fn native_trash(path: str) -> FileOutcome needs { NativeFiles } {
+    let why = Vec.filled<u8>(MAX_REASON_BYTES, 0)
+    outcome(NativeFiles.trash(std.bytes.of_str(path), mut why), why)
+}
+
+priv fn outcome(code: i64, why: Vec<u8>) -> FileOutcome {
+    if code == 0 { return .Done }
+    if code < 0 { return .Exists }
+    .Failed(std.text.from_utf8_lossy(why[..code.to_u64()]))
+}
+
+/// The place of the last right click after the previous call, from the top left of the window.
+pub fn take_context_click() -> Option<(f32, f32)> needs { ContextClicks } {
+    let at = Vec.filled<f32>(2, 0.0)
+    if ContextClicks.take(mut at) == 0 { .None } else { .Some((at[0], at[1])) }
+}

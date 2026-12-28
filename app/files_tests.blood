@@ -1,0 +1,258 @@
+/// The sidebar file actions, driven through the window on a memory disk.
+namespace bm.app
+
+priv fn tree_row(s: Shell, rel: str) -> ui.Id {
+    sidebar_tree_id().index(s.vault.entries.find_index({ e => e.rel == rel }) ?? 999)
+}
+
+/// Sends a right click to the middle of a node, as `main` does.
+fn Rig.right_click(mut r: Rig, id: ui.Id) -> bool needs { std.sys.Fs } {
+    let .Some(at) = r.w.rect_of(id) else { return false }
+    let .Some(msg) = context_click(r.w, r.s, at.x + at.w / 2.0, at.y + at.h / 2.0) else { return false }
+    r.apply(move msg)
+    true
+}
+
+/// Renames through the menu and the field.
+fn Rig.rename(mut r: Rig, rel: str, name: str) -> bool needs { std.sys.Fs } {
+    if !r.right_click(tree_row(r.s, rel)) || !r.click(menu_item_id(0)) { return false }
+    if r.w.focused() != rename_field_id() { return false }
+    r.type_text(name)
+    r.key(.Enter)
+    true
+}
+
+priv fn disk(path: str) -> str needs { std.sys.Fs } { let text: Option<str> = try std.sys.Fs.read_text(path); text ?? "<missing>" }
+
+test "a right click opens the menu for a note and a folder, and the menu closes" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        r.focus_editor()
+        assert r.right_click(tree_row(r.s, "other.md"))
+        assert r.s.menu is .Some(m) && m.rel == "other.md" && !m.is_dir
+        assert r.s.note.rel == "welcome.md"
+        for i in 0..3 { assert r.shows(menu_item_id(i)) }
+        r.key(.Escape)
+        assert r.s.menu is .None && !r.shows(menu_item_id(0))
+        r.type_text("!")
+        assert r.text() == "text!"
+
+        assert r.right_click(tree_row(r.s, "deep"))
+        assert r.s.menu is .Some(m) && m.is_dir
+        // A click outside the card closes the menu and does nothing else.
+        r.click_at(900.0, 600.0)
+        assert r.s.menu is .None && r.s.closed_folders.is_empty()
+        assert context_click(r.w, r.s, 900.0, 300.0) is .None
+
+        assert r.right_click(tree_row(r.s, "other.md"))
+        r.key(.Down)
+        r.key(.Down)
+        r.key(.Enter)
+        assert disk("/revealed") == "/v/other.md"
+    }
+}
+
+test "the menu stays inside the window and has a pointer cursor" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        send(mut r, .OpenMenu { rel: "other.md", x: W - 2.0, y: H - 2.0 })
+        let .Some(last) = r.w.rect_of(menu_item_id(2)) else { assert false; return }
+        assert last.x + last.w <= W && last.y + last.h <= H
+        r.input(.Move { x: last.x + 5.0, y: last.y + 5.0 })
+        assert desired_cursor(r.s, r.w) is .Pointer
+        r.input(.Move { x: 600.0, y: 300.0 })
+        assert desired_cursor(r.s, r.w) is .Default
+        send(mut r, .StartRename("other.md"))
+        let .Some(field) = r.w.rect_of(rename_field_id()) else { assert false; return }
+        r.input(.Move { x: field.x + 5.0, y: field.y + 5.0 })
+        assert desired_cursor(r.s, r.w) is .Text
+    }
+}
+
+test "rename saves with Return, cancels with Esc and keeps the open note" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        assert r.right_click(tree_row(r.s, "welcome.md")) && r.click(menu_item_id(0))
+        r.type_text("nope")
+        assert r.s.renaming is .Some(n) && n.name == "nope"
+        r.key(.Escape)
+        assert r.s.renaming is .None && disk("/v/welcome.md") == "text"
+
+        assert r.rename("welcome.md", "Home page")
+        assert r.s.renaming is .None && r.s.note.rel == "Home page.md" && r.text() == "text"
+        assert disk("/v/Home page.md") == "text" && disk("/v/welcome.md") == "<missing>"
+        assert r.s.status == "Renamed welcome to Home page."
+        r.type_text("!")
+        r.advance_ms(1000)
+        assert r.text().contains("!") && disk("/v/Home page.md") == r.text() && disk("/v/welcome.md") == "<missing>"
+        send(mut r, .Poll)
+        assert r.s.note.disk is .Same && !r.s.note.dirty
+    }
+}
+
+test "rename refuses bad names and names that exist, and keeps the field open" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("[[other]]")?
+        write("/v/late.txt", "")?
+        for (name, why) in [("", "empty"), ("a/b", "separator"), ("a\\b", "separator"), (".x", "hidden"), ("Welcome", "exists"), ("a#b", "link in welcome.md")] {
+            send(mut r, .StartRename("other.md"))
+            send(mut r, .EditRename(name.clone()))
+            send(mut r, .CommitRename)
+            assert r.s.status.contains(why) && r.s.renaming is .Some(_)
+            assert disk("/v/other.md") == "# Other\n\nbody" && disk("/v/welcome.md") == "[[other]]"
+        }
+        // The vault does not know this file yet, so the disk refuses the name.
+        write("/v/new.md", "keep")?
+        send(mut r, .EditRename("new"))
+        send(mut r, .CommitRename)
+        assert r.s.status.contains("exists") && disk("/v/new.md") == "keep" && disk("/v/other.md") != "<missing>"
+        write("/deny", "")?
+        send(mut r, .EditRename("fine"))
+        send(mut r, .CommitRename)
+        assert r.s.status == "Bloodmark cannot rename other: Permission denied." && disk("/v/welcome.md") == "[[other]]"
+    }
+}
+
+test "rename updates links and embeds in all notes and keeps headings and aliases" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v/deep")?
+        write("/v/a.md", "[[other#Part|the other]] ![[other.md]] [[deep/inner]] `[[other]]`")?
+        write("/v/deep/b.md", "[[../other]] [[other]]")?
+        let r = open_rig("see [[Other]] now")?
+        r.focus_editor()
+        r.type_text(" and [[other|x]]")
+        assert r.rename("other.md", "Plan")
+        assert disk("/v/a.md") == "[[Plan#Part|the other]] ![[Plan.md]] [[deep/inner]] `[[other]]`"
+        assert disk("/v/deep/b.md") == "[[../Plan]] [[Plan]]"
+        assert disk("/v/welcome.md") == "see [[Plan]] now and [[Plan|x]]" && r.text() == disk("/v/welcome.md")
+        assert !r.s.note.dirty && r.s.status == "Renamed other to Plan. Updated the links in 3 notes."
+        assert r.s.ready.link("welcome.md", "Plan") == .Some("Plan.md")
+        // The caret stays at the end of the text that the user typed.
+        r.type_text("!")
+        assert r.text().ends_with("[[Plan|x]]!")
+    }
+}
+
+test "rename leaves links to another note with the same name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v/one")?
+        std.sys.Fs.make_dir_all("/v/two")?
+        write("/v/one/Note.md", "1")?
+        write("/v/one/x.md", "[[Note]]")?
+        write("/v/two/Note.md", "2")?
+        write("/v/two/y.md", "[[Note]] [[one/Note]]")?
+        let r = open_rig("text")?
+        assert r.rename("one/Note.md", "Done")
+        assert disk("/v/one/x.md") == "[[Done]]" && disk("/v/two/y.md") == "[[Note]] [[one/Done]]"
+        // `y` finds the nearer note after this rename. Bloodmark says so and does not edit it.
+        write("/v/two/z.md", "[[other]]")?
+        send(mut r, .Poll)
+        assert r.rename("two/Note.md", "other")
+        assert disk("/v/two/z.md") == "[[other]]" && r.s.status.contains("1 link to another note with this name now opens this one.")
+    }
+}
+
+test "rename of a folder moves the open note and the links with a path" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("[[deep/inner]] [[inner]]")?
+        send(mut r, .Open("deep/inner.md"))
+        assert r.rename("deep", "far")
+        assert r.s.note.rel == "far/inner.md" && disk("/v/welcome.md") == "[[far/inner]] [[inner]]"
+        assert disk("/v/far/inner.md") == "# Inner" && r.s.status.starts_with("Renamed deep to far.")
+        send(mut r, .StartRename("far"))
+        send(mut r, .EditRename("other"))
+        send(mut r, .CommitRename)
+        assert r.s.note.rel == "other/inner.md"
+    }
+}
+
+test "rename keeps conflicted edits of the open note and of a parked note" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("[[other]]")?
+        r.focus_editor()
+        r.type_text(" mine")
+        write("/v/welcome.md", "[[other]] theirs")?
+        send(mut r, .Poll)
+        assert r.s.note.disk is .Changed(_)
+        assert r.rename("other.md", "Plan")
+        assert r.text() == "[[Plan]] mine" && disk("/v/welcome.md") == "[[Plan]] theirs"
+        assert r.s.note.disk == .Changed("[[Plan]] theirs") && r.s.note.dirty
+
+        assert r.rename("welcome.md", "Home")
+        assert r.s.note.rel == "Home.md" && r.text() == "[[Plan]] mine" && disk("/v/Home.md") == "[[Plan]] theirs"
+        r.advance_ms(2000)
+        send(mut r, .Poll)
+        assert r.s.note.disk is .Changed(_) && disk("/v/Home.md") == "[[Plan]] theirs"
+
+        send(mut r, .Open("Plan.md"))
+        assert r.s.is_unsaved("Home.md")
+        assert r.rename("Plan.md", "Next") && r.rename("Home.md", "Start")
+        send(mut r, .Open("Start.md"))
+        assert r.text() == "[[Next]] mine" && r.s.note.disk == .Changed("[[Next]] theirs")
+        send(mut r, .KeepMine)
+        r.advance_ms(2000)
+        assert disk("/v/Start.md") == "[[Next]] mine" && disk("/v/welcome.md") == "<missing>"
+    }
+}
+
+test "rename keeps valid properties" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("---\nup: \"[[other]]\"\n---\n[[other]]")?
+        assert r.rename("other.md", "Say \"hi\"")
+        assert disk("/v/welcome.md") == "---\nup: \"[[other]]\"\n---\n[[Say \"hi\"]]"
+        assert r.rename("Say \"hi\".md", "other") && r.rename("other.md", "Plan")
+        assert disk("/v/welcome.md") == "---\nup: \"[[Plan]]\"\n---\n[[Plan]]"
+    }
+}
+
+test "the Trash takes the open note, and autosave does not create it again" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        r.focus_editor()
+        r.type_text(" last words")
+        assert r.right_click(tree_row(r.s, "welcome.md")) && r.click(menu_item_id(1))
+        assert disk("/v/welcome.md") == "<missing>" && disk("/trash/welcome.md") == "text last words"
+        assert r.s.note.rel.is_empty() && r.text() == "" && r.s.unsaved() == 0 && r.s.save_badge() is .None
+        assert r.s.status == "Moved welcome to the Trash." && !r.s.vault.entries.any({ e => e.rel == "welcome.md" })
+        r.type_text("ghost")
+        r.advance_ms(5000)
+        send(mut r, .Poll)
+        r.cmd('s')
+        assert disk("/v/welcome.md") == "<missing>" && r.text() == ""
+        r.input(.Move { x: 500.0, y: 300.0 })
+        assert desired_cursor(r.s, r.w) is .Default
+        send(mut r, .RequestClose)
+        assert r.quit && !disk("/prefs.txt").contains("last_note")
+    }
+}
+
+test "the Trash takes a folder with the open note, and leaves other open notes" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        send(mut r, .Trash("other.md"))
+        assert r.s.note.rel == "welcome.md" && r.text() == "text"
+        send(mut r, .Open("deep/inner.md"))
+        send(mut r, .Trash("deep"))
+        assert r.s.note.rel.is_empty() && disk("/trash/deep/inner.md") == "# Inner" && disk("/v/deep/inner.md") == "<missing>"
+    }
+}
+
+test "the Trash refuses a note with conflicted edits and reports a failure" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        r.focus_editor()
+        r.type_text(" mine")
+        write("/v/welcome.md", "theirs")?
+        send(mut r, .Trash("welcome.md"))
+        assert r.text() == "text mine" && disk("/v/welcome.md") == "theirs" && r.s.status.contains("not on the disk")
+        send(mut r, .Open("other.md"))
+        send(mut r, .Trash("welcome.md"))
+        assert r.s.is_unsaved("welcome.md") && disk("/v/welcome.md") == "theirs"
+        write("/deny", "")?
+        send(mut r, .Trash("other.md"))
+        assert r.s.note.rel == "other.md" && r.s.status == "Bloodmark cannot move other to the Trash: Permission denied"
+        std.sys.Fs.remove("/v/other.md")?
+        send(mut r, .Reveal("other.md"))
+        assert r.s.status.contains("cannot show other") && disk("/revealed") == "<missing>"
+    }
+}

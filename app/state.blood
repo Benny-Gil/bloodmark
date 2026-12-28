@@ -15,6 +15,18 @@ pub enum Msg {
     FocusEditor
     ToggleTheme
     ToggleSidebar
+    ToggleOutline
+    /// A position in `Doc.toc`.
+    GoTo(u64)
+    OpenMenu { rel: str, x: f32, y: f32 }
+    CloseMenu
+    MoveInMenu(bool)
+    StartRename(str)
+    EditRename(str)
+    CommitRename
+    CancelRename
+    Trash(str)
+    Reveal(str)
     ToggleFolder(str)
     Open(str)
     /// A full path from Finder or `open -a`: a note or a folder.
@@ -180,6 +192,14 @@ pub struct Shell {
     /// The next frame has a new layout.
     pub relaid: bool = false
     pub aligned: Option<Aligned> = .None
+    pub outline: bool = false
+    /// The position in `Doc.toc` of the section that the panes show.
+    pub section: Option<u64> = .None
+    pub section_hold: SectionHold = .None
+    pub menu: Option<RowMenu> = .None
+    pub renaming: Option<Renaming> = .None
+    /// The rename field must select its text after it gets the focus.
+    pub select_name: bool = false
     /// The settings at the last write, and at the last change.
     pub prefs_saved: Prefs = Prefs {}
     pub prefs_seen: Prefs = Prefs {}
@@ -263,7 +283,7 @@ pub fn Note.new(rel: str, text: str) -> Note {
 }
 
 /// Dirty means that the disk does not have the text of the editor.
-priv fn Note.check(mut n: Note) { n.dirty = n.disk is .Removed || n.editor.text() != n.saved }
+fn Note.check(mut n: Note) { n.dirty = n.disk is .Removed || n.editor.text() != n.saved }
 
 pub fn Shell.new(move vault: bm.vault.Vault, move note: Note) -> Shell needs { std.sys.Fs } {
     let s = Shell { vault, note }
@@ -287,7 +307,8 @@ pub fn Shell.diagram_width(s: Shell) -> f32 {
     let cap = DIAGRAM_WIDTH * us
     if s.mode is .Edit { return cap }
     let side = if s.sidebar { sidebar_width(s, s.viewport_w) + SIDEBAR_DIVIDER_W } else { 0.0 }
-    let main_w = if s.viewport_w > side { s.viewport_w - side } else { 320.0 }
+    let room = if s.viewport_w > side { s.viewport_w - side } else { 320.0 }
+    let main_w = room - outline_width(s, room)
     let pr_w = if s.mode is .Split {
         let (_, right) = split_widths(s, main_w)
         right
@@ -311,9 +332,11 @@ fn Shell.clear_resizing(mut s: Shell) {
 }
 
 pub fn Shell.has_vault(s: Shell) -> bool { !s.vault.root.is_empty() }
+/// In a vault without an open note, there is no file for the text.
+pub fn Shell.can_edit(s: Shell) -> bool { !s.has_vault() || !s.note.rel.is_empty() }
 pub fn Shell.can_autosave(s: Shell) -> bool { s.has_vault() && !s.note.rel.is_empty() && s.note.disk is .Same }
 pub fn Shell.has_modal(s: Shell) -> bool {
-    s.switcher is .Some(_) || s.open_dir is .Some(_) || s.closing
+    s.switcher is .Some(_) || s.open_dir is .Some(_) || s.menu is .Some(_) || s.closing
 }
 
 pub fn Shell.save_badge(s: Shell) -> SaveBadge {
@@ -390,13 +413,51 @@ priv fn update(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.
         .ToggleSidebar => {
             s.clear_resizing()
             s.sidebar = !s.sidebar
+            s.renaming = .None
             s.prepare()
+        }
+        .ToggleOutline => {
+            s.clear_resizing()
+            s.outline = !s.outline
+            s.prepare()
+            s.focus_editor(mut cmds)
+        }
+        .GoTo(ix) => {
+            s.go_to_heading(ix)
+            s.focus_editor(mut cmds)
+        }
+        .OpenMenu { rel, x, y } => s.open_menu(rel, x, y, mut cmds)
+        .CloseMenu => {
+            s.menu = .None
+            s.focus_editor(mut cmds)
+        }
+        .MoveInMenu(down) => s.move_in_menu(down, mut cmds)
+        .StartRename(rel) => s.start_rename(rel, mut cmds)
+        .EditRename(name) => {
+            if s.renaming is .Some(r) { s.renaming = .Some(Renaming { rel: r.rel.clone(), is_dir: r.is_dir, name }) }
+        }
+        .CommitRename => {
+            if s.commit_rename(mut cmds) { s.focus_editor(mut cmds) }
+        }
+        .CancelRename => {
+            s.renaming = .None
+            s.status = ""
+            s.focus_editor(mut cmds)
+        }
+        .Trash(rel) => {
+            s.trash(rel)
+            s.focus_editor(mut cmds)
+        }
+        .Reveal(rel) => {
+            s.reveal_in_finder(rel)
+            s.focus_editor(mut cmds)
         }
         .ToggleFolder(rel) => {
             if s.closed_folders.contains(rel) { s.closed_folders.retain { x => x != rel } } else { s.closed_folders.push(rel) }
         }
         .Open(rel) => {
             s.switcher = .None
+            s.renaming = .None
             if s.open(rel) { s.focus_editor(mut cmds) }
         }
         .OpenPath(path) => {
@@ -452,7 +513,6 @@ priv fn update(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.
         }
         .SplitMove { ptr_x, panes_x, panes_w } => {
             if !s.resizing_split { return }
-            if panes_x + panes_w > 0.0 { s.viewport_w = panes_x + panes_w }
             let usable = if panes_w > SPLIT_DIVIDER_W { panes_w - SPLIT_DIVIDER_W } else { return }
             let target_ed = (ptr_x - s.split_grab) - panes_x
             let next = clamp_split_ratio(target_ed / usable, panes_w, s.ui_scale())
@@ -667,6 +727,7 @@ priv fn Shell.quit(mut s: Shell, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Des
 }
 
 priv fn Shell.begin_new(mut s: Shell, seed: str, is_folder: bool, mut cmds: ui.Cmds<Msg>) {
+    s.renaming = .None
     if s.has_vault() {
         s.naming_folder = is_folder
         s.naming = .Some(seed.clone())
@@ -680,7 +741,7 @@ priv fn Shell.begin_new(mut s: Shell, seed: str, is_folder: bool, mut cmds: ui.C
     }
 }
 
-priv fn Shell.uncollapse_ancestors(mut s: Shell, rel: str, include_self: bool) {
+fn Shell.uncollapse_ancestors(mut s: Shell, rel: str, include_self: bool) {
     let parts = rel.split("/")
     let limit = if include_self { parts.len() } else if parts.len() > 1 { parts.len() - 1 } else { 0 }
     let cur = ""
@@ -712,15 +773,16 @@ priv fn Shell.apply_ui_scale(mut s: Shell, next: u64) needs { std.sys.Fs } {
 }
 
 /// A click on a control takes the focus. Give it back, so that typing continues.
-priv fn Shell.focus_editor(s: Shell, mut cmds: ui.Cmds<Msg>) {
+fn Shell.focus_editor(s: Shell, mut cmds: ui.Cmds<Msg>) {
     if s.mode != .Preview { cmds.focus(editor_id()) }
 }
 
-priv fn Shell.reparse(mut s: Shell) needs { std.sys.Fs } {
+fn Shell.reparse(mut s: Shell) needs { std.sys.Fs } {
     let text = s.note.editor.text().to_owned()
     let (words, chars) = count_text(text)
     s.words = words
     s.chars = chars
+    s.section_hold = .None
     s.show_doc(bm.doc.parse(text))
     s.refresh_find()
 }
@@ -739,7 +801,7 @@ pub fn count_text(text: str) -> (u64, u64) {
     (words, chars)
 }
 
-priv fn Shell.schedule_autosave(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+fn Shell.schedule_autosave(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     s.edit_seq += 1
     if s.note.dirty && s.can_autosave() {
         s.autosave_pending = true
@@ -770,6 +832,7 @@ priv fn Shell.edited(mut s: Shell, edits: Vec<ui.doc.EditDelta>, mut cmds: ui.Cm
 }
 
 priv fn Shell.edit(mut s: Shell, event: EditorEvent, grid: Grid, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Desk } {
+    if !s.can_edit() { return }
     if event is .Press { x, .. } { s.editor_text_hovered = x >= grid.gutter_w }
     if event is .Key { key, mods } {
         let chord = ui.edit_key(key, mods)
@@ -800,7 +863,7 @@ priv fn Shell.toggle_task(mut s: Shell, at: u64, mut cmds: ui.Cmds<Msg>) needs {
     s.edited(edits, mut cmds)
 }
 
-priv fn Shell.path_of(s: Shell, rel: str) -> str { std.path.join(s.vault.root, rel) }
+fn Shell.path_of(s: Shell, rel: str) -> str { std.path.join(s.vault.root, rel) }
 
 /// Shows a note. Clean edits flush first; conflicted edits stay in memory.
 pub fn Shell.open(mut s: Shell, rel: str) -> bool needs { std.sys.Fs } {
@@ -851,14 +914,9 @@ priv fn Shell.follow(mut s: Shell, from: str, target: str, heading: Option<str>)
         if !s.open(rel) { return }
     }
     if heading is .Some(h) {
-        for t in s.doc.toc {
-            if t.slug == h || t.text.trim().lower() == h.trim().lower() {
-                let at = t.span.start
-                s.note.editor.select(at, at)
-                s.note.editor.scroll = s.note.editor.row_of(at).to_f32() * s.editor_line_h()
-                s.jump = s.doc.blocks.find_index { b => b.span.start == at }
-                return
-            }
+        if s.doc.toc.find_index({ t => t.slug == h || t.text.trim().lower() == h.trim().lower() }) is .Some(ix) {
+            s.go_to_heading(ix)
+            return
         }
         s.status = "The note has no heading $h."
     }
@@ -866,7 +924,7 @@ priv fn Shell.follow(mut s: Shell, from: str, target: str, heading: Option<str>)
 
 /// Compares the open note with the disk. A clean note takes the new text. A note with
 /// unsaved edits keeps its text and shows the banner. Returns true when the text changed.
-priv fn Shell.sync_note(mut s: Shell) -> bool needs { std.sys.Fs } {
+fn Shell.sync_note(mut s: Shell) -> bool needs { std.sys.Fs } {
     if s.note.rel.is_empty() { return false }
     let path = s.path_of(s.note.rel)
     let loaded: Option<str> = try bm.vault.load_note(path)
@@ -935,7 +993,7 @@ priv fn Shell.poll_disk(mut s: Shell) needs { std.sys.Fs } {
     }
 }
 
-priv fn Shell.rescan(mut s: Shell) needs { std.sys.Fs } {
+fn Shell.rescan(mut s: Shell) needs { std.sys.Fs } {
     let fresh = try bm.vault.scan_vault(s.vault.root)
     match move fresh {
         .Ok(vault) => {
@@ -946,7 +1004,7 @@ priv fn Shell.rescan(mut s: Shell) needs { std.sys.Fs } {
     }
 }
 
-priv fn Shell.autosave_now(mut s: Shell) -> bool needs { std.sys.Fs } {
+fn Shell.autosave_now(mut s: Shell) -> bool needs { std.sys.Fs } {
     s.autosave_pending = false
     if !s.note.dirty || !s.can_autosave() { return !s.note.dirty }
     let path = s.path_of(s.note.rel)
@@ -978,7 +1036,7 @@ priv fn Shell.autosave_now(mut s: Shell) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn Shell.flush_parked(mut s: Shell) needs { std.sys.Fs } {
+fn Shell.flush_parked(mut s: Shell) needs { std.sys.Fs } {
     let kept: Vec<Note> = []
     let parked = std.mem.take(mut s.parked)
     for note in move parked {
@@ -1167,6 +1225,8 @@ priv fn Shell.switch_vault(mut s: Shell, target: str) -> bool needs { std.sys.Fs
             s.parked = []
             s.folds = []
             s.closed_folders = []
+            s.menu = .None
+            s.renaming = .None
             s.naming = .None
             s.naming_folder = false
             s.open_dir = .None

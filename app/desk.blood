@@ -10,11 +10,17 @@ pub service Desk {
     /// The text of the settings file.
     fn read_prefs() -> Option<str>
     fn write_prefs(text: str) -> bool
+    /// Never replaces a file. The paths are absolute.
+    fn rename_file(from: str, to: str) -> FileOutcome
+    /// Moves a file or a folder to the Trash of the user.
+    fn trash_file(path: str) -> FileOutcome
+    /// Selects the item in a Finder window.
+    fn reveal_file(path: str) -> bool
 }
 
 /// `host` is the handle of the open window. Without `keep`, the settings file of the user stays
 /// unread and unchanged.
-pub layer Desk.Live(host: u64, keep: bool): Desk needs { ui.WindowHost, std.sys.Process, std.sys.Env, std.sys.Fs } {
+pub layer Desk.Live(host: u64, keep: bool): Desk needs { ui.WindowHost, NativeFiles, std.sys.Process, std.sys.Env, std.sys.Fs } {
     fn read_clipboard() -> Option<str> { ui.engine.host_clipboard_read(host) }
 
     fn write_clipboard(text: str) -> bool { ui.engine.host_clipboard_write(host, text) }
@@ -63,6 +69,19 @@ pub layer Desk.Live(host: u64, keep: bool): Desk needs { ui.WindowHost, std.sys.
             std.sys.Fs.write_atomic(path, text)?
         }
         done.is_some()
+    }
+
+    fn rename_file(from: str, to: str) -> FileOutcome { native_rename(from, to) }
+
+    fn trash_file(path: str) -> FileOutcome { native_trash(path) }
+
+    fn reveal_file(path: str) -> bool {
+        // A relative path can look like an option of `open`.
+        if !path.starts_with("/") { return false }
+        let cmd = std.sys.command("/usr/bin/open")
+        cmd.args.push("-R")
+        cmd.args.push(path.clone())
+        (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code { code } && code == 0
     }
 }
 

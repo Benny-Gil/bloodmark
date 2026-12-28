@@ -14,6 +14,20 @@ priv layer Desk.InFile: Desk needs { std.sys.Fs } {
     fn home_dir() -> Option<str> { .Some("/home/user") }
     fn read_prefs() -> Option<str> { let text: Option<str> = try std.sys.Fs.read_text("/prefs.txt"); text }
     fn write_prefs(text: str) -> bool { (try std.sys.write_text("/prefs.txt", text)).is_ok() }
+    fn rename_file(from: str, to: str) -> FileOutcome {
+        if std.sys.Fs.exists("/deny") ?? false { return .Failed("Permission denied") }
+        if from.lower() != to.lower() && (std.sys.Fs.exists(to) ?? true) { return .Exists }
+        if (try std.sys.Fs.rename(from, to)).is_ok() { .Done } else { .Failed("No such file or directory") }
+    }
+    fn trash_file(path: str) -> FileOutcome {
+        if std.sys.Fs.exists("/deny") ?? false { return .Failed("Permission denied") }
+        let done: Option<()> = try {
+            std.sys.Fs.make_dir_all("/trash")?
+            std.sys.Fs.rename(path, std.path.join("/trash", bm_file_name(path)))?
+        }
+        if done.is_some() { .Done } else { .Failed("No such file or directory") }
+    }
+    fn reveal_file(path: str) -> bool { (try std.sys.write_text("/revealed", path)).is_ok() }
 }
 
 struct PendingTimer {
@@ -1549,4 +1563,9 @@ test "a path that Bloodmark cannot show keeps the open note" {
             assert r.s.status.contains(path)
         }
     }
+}
+
+priv fn bm_file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
 }

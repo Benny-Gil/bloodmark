@@ -55,6 +55,7 @@ Render one frame to a file without a window:
 ```blood
 pub fn parse(src: str) -> Doc
 pub fn toggle_task(src: str, byte_offset: u64) -> Option<str>
+pub fn link_spots(src: str) -> Vec<LinkSpot>
 pub fn Span.len(s: Span) -> u64
 ```
 
@@ -77,6 +78,7 @@ The contract:
 - Every `Span` is a half-open byte range in the original source, with the frontmatter included.
 - `TaskItem.offset` is the byte between `[` and `]`. `toggle_task` returns `.None` for any other byte.
 - `%%comments%%` do not appear in the model.
+- `link_spots` gives each wikilink and embed as `LinkSpot { span, target }`. The span covers only the path part, so a change of it keeps the heading and the alias. Links in the properties are included. Code, formulas and comments are not.
 
 `md` finds the blocks, and `doc/inlines.blood` parses the inline text, because `md` does not know the Obsidian syntax. `doc/emphasis.blood` applies the CommonMark delimiter rules to `*` and `_`:
 
@@ -148,6 +150,8 @@ pub enum EmbedLoad {
     TooDeep
     Unreadable(str)
 }
+pub struct Move { from: str, to: str }
+pub enum Retarget { Keep, Hidden, Change(str), Impossible }
 pub const MAX_EMBED_DEPTH: u64 = 5
 
 pub fn scan_vault(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError }
@@ -162,6 +166,12 @@ pub fn poll_changed(mut state: PollState, paths: Vec<str>) -> Vec<Change> needs 
 pub fn mark_saved(mut state: PollState, path: str) needs { std.sys.Fs }
 pub fn PollState.new() -> PollState
 pub fn PollState.accept(mut state: PollState, path: str) needs { std.sys.Fs }
+pub fn plan_move(vault: Vault, rel: str, typed: str) -> Move fails { BadNotePath }
+pub fn retarget(before: Vault, after: Vault, m: Move, from_rel: str, target: str) -> Retarget
+pub fn Vault.moved(vault: Vault, m: Move) -> Vault
+pub fn Move.apply(m: Move, rel: str) -> str
+pub fn Move.holds(m: Move, rel: str) -> bool
+pub fn is_at_or_below(rel: str, folder: str) -> bool
 pub fn VaultEntry.is_note(e: VaultEntry) -> bool
 pub fn is_note_path(rel: str) -> bool
 pub fn display_name(rel: str) -> str
@@ -183,6 +193,14 @@ pub fn display_name(rel: str) -> str
 - A target with a folder must match that folder. `[[wrong/note]]` does not fall back to a `note` in a different folder.
 - `load_embed` loads one level. The caller parses `content` and calls again for each embed in it. Pass an empty `chain` for the open note, and pass `rel` and `chain` of `EmbedLoad.Note` for the next level.
 - The chain finds a cycle, so one note can still appear two times side by side.
+
+### Rename
+
+These functions do not use the disk. `bm.app` does the rename and writes the notes.
+
+- `plan_move` refuses a name that is empty, that has a path separator, that a scan hides, or that a sibling has. `a.md` and `a.markdown` count as the same name.
+- `retarget` compares the resolution of one link before and after the move. `Keep` means that the link is still correct. `Hidden` means that the link named a different file, and that the new name is now nearer.
+- `Change` keeps the style of the link: a plain name, a path or an extension. When the plain name finds a different note, the new target has a path.
 
 ### Changes on the disk
 
@@ -231,11 +249,14 @@ pub fn render_html_cabi(markdown: [u8], title: [u8], truncated_from_bytes: u64, 
 |---|---|
 | `main.blood` | Reads the arguments, opens the vault and runs `ui.app.Runner` |
 | `state.blood` | `Shell` (the state), `Msg`, and `on`, the only function that changes the state |
-| `desk.blood` | The `Desk` service: the text clipboard, web links and the settings file |
+| `desk.blood` | The `Desk` service: the text clipboard, web links, the settings file, rename, the Trash and Finder |
+| `files.blood` | The file actions of the sidebar: the context menu, rename with its link updates, the Trash and Finder |
+| `outline.blood` | The outline panel and the current section |
 | `prefs.blood` | `Prefs`: the settings that stay between launches |
 | `find.blood` | Find in the open note: the search and the bar |
 | `sync.blood` | `settle`, the step after each frame: reveal a match, follow a heading and align the panes |
 | `open_docs.blood`, `native/` | The `OpenDocs` service: the files and folders that Finder sends |
+| `native_files.blood`, `native/` | The `NativeFiles` and `ContextClicks` services: a safe rename, the Trash and right clicks |
 | `editor.blood`, `editor_view.blood` | The editor model, and its drawing and input |
 | `shell.blood` | The toolbar, the sidebar, the status line and the dialogs |
 | `prepared.blood` | Diagrams, code colors, formulas, links and embeds that stay between frames |
@@ -266,9 +287,15 @@ The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `
 - Edit mode and Preview mode do not move the hidden pane. Split mode then follows the pane that moved.
 - Only `draw` can measure text with the real font. The editor keeps its number of columns as the width of an empty node, and `drawn_grid` reads it.
 
+### Outline
+
+- The rows come from `Doc.toc`. `mark_section` runs after `settle` has aligned the panes. It reads the editor offset, or the preview offset in Preview mode.
+- The reading line is at the top of the pane and moves to the bottom during the last screen, so each heading gets its turn. After a click, `Shell.section_hold` keeps the mark on that heading until the user scrolls.
+- The panel is 210pt wide at 100% scale, and a maximum of 30% of the room next to the sidebar.
+
 ### Settings
 
-- The file has one `key=value` line for each setting: `theme`, `font_size`, `ui_scale_pct`, `mode`, `sidebar`, `sidebar_w`, `split_ratio`, `last_vault` and `last_note`. The path is `~/Library/Application Support/Bloodmark/prefs.txt`, or `$XDG_CONFIG_HOME/bloodmark/prefs.txt` (default `~/.config`) on other systems.
+- The file has one `key=value` line for each setting: `theme`, `font_size`, `ui_scale_pct`, `mode`, `sidebar`, `sidebar_w`, `outline`, `split_ratio`, `last_vault` and `last_note`. The path is `~/Library/Application Support/Bloodmark/prefs.txt`, or `$XDG_CONFIG_HOME/bloodmark/prefs.txt` (default `~/.config`) on other systems.
 - The order is: flag, saved setting, default. A bad line, a missing file or a missing vault gives the default without an error.
 - `on` starts a 500ms timer after a change, and a quit writes at once. The write is atomic. It reads the file again and replaces only the settings that changed in this window, so a flag for one launch does not go to the file.
 - A path from Finder arrives after the first frame, so it replaces the saved vault and note on a cold launch. On each open, the new vault and note become the saved ones.
@@ -278,7 +305,10 @@ The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `
 
 - **New notes and folders:** The sidebar pins bordered, icon-bearing `Note` (`bm.vault.create_note`) and `Folder` (`bm.vault.create_folder`, `Cmd+Shift+N`) action buttons above a horizontal separator and the scrollable tree (with compact toolbar `doc.badge.plus` / `folder.badge.plus` icon buttons appearing whenever the sidebar is collapsed, and clicking them without an open vault opens the Open Folder modal). Folder rows expose a `+` button to create a note directly in that folder. The status line shows the `BadNotePath` reason, and the input field stays open.
 - **Switching folders:** The toolbar folder button (`Cmd+Shift+O`) opens a modal accepting a folder path (`~` supported) or launching the native macOS folder picker (`Desk.pick_folder` via `osascript`). Dirty clean edits flush before switching; unresolved conflicts block switching.
-- **Finder and `open -a`:** `pkg/ui` has no open-file method on its `NSApplication` delegate, so AppKit refuses each document with an alert. `native/open_documents.m` replaces the AppKit handler for `kAEOpenDocuments` and keeps the last path. After each turn, `main.blood` takes the path and sends `Msg.OpenPath`. A note in the open vault opens there. Any other note opens with its folder as the vault, and a folder becomes the vault. The rules of "Switching folders" apply. A path that Bloodmark cannot read leaves the open note as it is. Linux and Windows link `native/open_documents_stub.c`.
+- **Finder and `open -a`:** `pkg/ui` has no open-file method on its `NSApplication` delegate, so AppKit refuses each document with an alert. `native/open_documents.m` replaces the AppKit handler for `kAEOpenDocuments` and keeps the last path. After each turn, `main.blood` takes the path and sends `Msg.OpenPath`. A note in the open vault opens there. Any other note opens with its folder as the vault, and a folder becomes the vault. The rules of "Switching folders" apply. A path that Bloodmark cannot read leaves the open note as it is. Linux and Windows link `native/desktop_stub.c`.
+- **Context menu:** The macOS view of `pkg/ui` has only `mouseDown:`, so `on_input` never receives a right click. `native/context_click.m` keeps the place of a right click or a Control-click. After each turn, `main.blood` gives it to `context_click`, which finds the sidebar row in the last frame.
+- **Rename:** `commit_rename` saves the clean edits, plans all link changes, and only then renames the item. `Desk.rename_file` uses `RENAME_EXCL`, so it never replaces a file. A note that another program changed after the plan stays as it is, and the status line names it. Text in memory gets the same link changes, and a conflict stays a conflict.
+- **Trash:** `Desk.trash_file` uses `NSFileManager.trashItemAtURL`. Edits that are not on the disk stop the action. When the open note goes to the Trash, the window has no open note, and the editor accepts no text.
 - **Saves & autosave:** Dirty edits schedule a 700ms debounced autosave (`Cmds.after`) keyed by `edit_seq`. Switching notes, creating a note, switching folders, or closing the window flushes pending clean edits immediately. Manual save uses `Cmd+S` (no Save button in the toolbar). Both autosave and manual `Cmd+S` check `poll_changed` and compare the disk against `note.saved`, pausing autosave on external conflicts without overwriting and calling `mark_saved` directly after `save_note`.
 - **Embeds:** `Prepared` calls `load_embed` with `MAX_EMBED_DEPTH`. It keeps one result for each chain and target, because the same target can be a cycle in one place only. Each result without a note shows a card.
 - **Embed limit:** One page loads a maximum of 64 embedded notes. The others show a card.
@@ -302,6 +332,7 @@ The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `
 | `--ui-scale <pct>` | Initial interface scale (`80..=150`, default `100`) |
 | `--split <pct>` | Initial split ratio percent (`20..=80`, default `50`) |
 | `--sidebar-width <pt>` | Initial sidebar width in base points (`160..=420`, default `240`) |
+| `--outline show\|hide` | The outline panel. The default is `hide` |
 | `--find <text>` | Opens Find with this text |
 | `--headless-render <png>` | Renders to a file without a window. The `ui` host reads this flag |
 | `--frames <n>` | The number of frames for `--headless-render` |

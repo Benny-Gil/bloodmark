@@ -19,7 +19,10 @@ pub fn draw_editor(s: Shell, mut v: ui.View<Msg>, k: Look, width: f32, height: f
     let grid = Grid.scaled(width, height, cell, s.editor_line_h(), s.editor_gutter_w(), s.editor_text_top(), 16.0 * s.ui_scale())
     let page = v.style(ui.Style { bg: .Some(k.bg), clip_children: true })
     v.stack("editor", ui.Box { w: .Fixed(width), h: .Fixed(height), style: page }) { mut v =>
-        if e.cols == grid.cols {
+        if !s.can_edit() {
+            // Split mode has this message in the preview.
+            if s.mode is .Edit { let _ = v.paint_text("No note is open.", ui.PaintText { at: ui.Rect { x: grid.gutter_w, y: grid.text_top, w: width, h: grid.line_h }, color: k.faint, font: ui.Font.sized(15.0 * s.text_scale(), ui.FACE_REGULAR) }) }
+        } else if e.cols == grid.cols {
             paint_editor(mut v, e, s.find, e.rows, k, grid, width, mono_pt, s.text_scale())
         } else {
             // The pane got a new width. The next input stores these rows.

@@ -708,3 +708,22 @@ priv fn welcome_src() -> str {
 priv fn architecture_src() -> str {
     "---\ntitle: Architecture\ntags:\n  - bloodmark\n  - design\n---\n\n# Architecture\n\nThis note is the target of the links in [[welcome]].\n\n## Packages\n\n| Package | Job |\n|---|---|\n| `bm.doc` | Parses Markdown |\n| `bm.diagram` | Lays out Mermaid, code and math |\n| `bm.vault` | Finds, loads and saves notes |\n| `bm.app` | Draws the window |\n\n```mermaid\nflowchart TD\n    app[bm.app] --> doc[bm.doc]\n    app --> diagram[bm.diagram]\n    app --> vault[bm.vault]\n```\n\n> [!IMPORTANT]\n> Only `bm.app` uses the window. #design\n\nGo back to [[welcome#Tasks|the tasks]].\n"
 }
+
+test "link_spots finds each link target and keeps headings and aliases out of the span" {
+    let src = "---\nup: \"[[Home]]\"\n---\n# See [[A]]\n\n[[ dir/B #part|name]] and ![[C.md|300]] [[#here]]\n\n> [!note] Title [[D]]\n> body [[E]]\n\n- item [[F]]\n  - [[G]]\n\n> plain [[H]]\n"
+    let spots = link_spots(src)
+    assert [s.target.clone() for s in spots] == ["Home", "A", "dir/B", "C.md", "D", "E", "F", "G", "H"]
+    for s in spots { assert src[s.span.start..s.span.end] == s.target }
+}
+
+test "link_spots finds equal table cells and an escaped bar" {
+    let src = "| a | b |\n|---|---|\n| [[X]] | [[X]] |\n| [[Y\\|alias]] | `[[Z]]` |\n"
+    let spots = link_spots(src)
+    assert [s.target.clone() for s in spots] == ["X", "X", "Y"]
+    assert spots[0].span.start < spots[1].span.start
+}
+
+test "link_spots ignores code, formulas, comments and escaped brackets" {
+    let src = "`[[A]]` $[[B]]$ \\[[C]] %%[[D]]%% [[ok]]\n\n```\n[[E]]\n```\n\n- list\n\n  ```\n  [[F]]\n  ```\n\n> ```\n> [[G]]\n> ```\n\n    [[H]]\n\none ` tick [[I]]\n\ntwo ` tick [[J]]\n"
+    assert [s.target.clone() for s in link_spots(src)] == ["ok", "I", "J"]
+}
