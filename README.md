@@ -13,7 +13,9 @@ A native macOS editor with a live preview for Obsidian and GitHub Flavored Markd
 
 ## Features
 
-- **Editor and live preview:** Edit, Split and Preview modes. The preview changes with each keystroke. The editor has undo, redo, a text clipboard, and word and character counts.
+- **Editor and live preview:** Edit, Split and Preview modes. The preview changes with each keystroke. In Split mode, a scroll of one pane moves the other pane to the same place. The editor has undo, redo, a text clipboard, and word and character counts.
+- **Find in the note:** <kbd>⌘F</kbd> marks all matches and shows a match counter. The search ignores case until you turn on `Aa`.
+- **Settings that stay:** Bloodmark remembers the theme, the mode, the sizes, the sidebar, the split and the last note.
 - **GitHub Flavored Markdown:** tables, task lists, strikethrough, alerts, autolinks and fenced code. A click on a checkbox in the preview changes the note.
 - **Obsidian syntax:** `[[wikilinks]]`, `![[embeds]]`, `==highlights==`, `#tags`, `%%comments%%`, YAML properties and foldable callouts.
 - **Diagrams, math and code:** Mermaid diagrams, LaTeX formulas in STIX Two Math, and code colors for 12 language groups. A block with an error shows a message.
@@ -36,13 +38,16 @@ cd bloodmark
 blood build bm.app.main -o bloodmark && ./bloodmark samples
 ```
 
-The general form is `./bloodmark [path] [flags]`. `path` is a vault folder or one note. Without a path, Bloodmark opens `samples`.
+The general form is `./bloodmark [path] [flags]`. `path` is a vault folder or one note. Without a path, Bloodmark opens the last vault and note, or `samples` when there is none.
 
 | Flag | Meaning |
 |---|---|
-| `--mode edit\|split\|preview` | The first view. The default is `split` |
-| `--theme dark\|light` | The first theme. The default is `dark` |
-| `--headless-render <png> --frames <n>` | Draws a maximum of `n` frames without a window and saves the last one as a PNG file |
+| `--mode edit\|split\|preview` | The first view. The default is the last mode, or `split` |
+| `--theme dark\|light` | The first theme. The default is the last theme, or `dark` |
+| `--find <text>` | Opens Find with this text |
+| `--headless-render <png> --frames <n>` | Draws a maximum of `n` frames without a window and saves the last one as a PNG file. It does not read or write the settings |
+
+Bloodmark keeps its settings in `~/Library/Application Support/Bloodmark/prefs.txt`. A flag wins over a saved setting for that launch. Delete the file to go back to the defaults.
 
 ```sh
 ./bloodmark samples --mode preview --theme light --headless-render preview.png --frames 5
@@ -81,6 +86,9 @@ Without `CODESIGN_IDENTITY`, the script produces a locally ad-hoc-signed bundle 
 | <kbd>⌘O</kbd> | Quick switcher. Use <kbd>↑</kbd>, <kbd>↓</kbd>, <kbd>Return</kbd> and <kbd>Esc</kbd> in the list |
 | <kbd>⌘N</kbd> | New note. <kbd>Return</kbd> creates it, and <kbd>Esc</kbd> cancels |
 | <kbd>⌘S</kbd> | Save |
+| <kbd>⌘F</kbd> | Find in the note. A selection on one line becomes the search text. In Preview mode, the window changes to Split mode |
+| <kbd>⌘G</kbd> <kbd>⇧⌘G</kbd> | Next or previous match. In the Find field, <kbd>Return</kbd> and <kbd>⇧Return</kbd> do the same |
+| <kbd>Esc</kbd> | Close Find and go back to the editor at the match |
 | <kbd>⌘Z</kbd> <kbd>⇧⌘Z</kbd> | Undo, redo |
 | <kbd>⌘X</kbd> <kbd>⌘C</kbd> <kbd>⌘V</kbd> <kbd>⌘A</kbd> | Cut, copy, paste, select all |
 

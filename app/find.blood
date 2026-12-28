@@ -1,0 +1,232 @@
+/// Find in the open note: the search, the active match and the bar above the editor.
+namespace bm.app
+
+priv const FIND_H: f32 = 38.0
+
+pub struct Find {
+    pub query: str = ""
+    /// Upper case and lower case are different.
+    pub exact: bool = false
+    /// In source order. Two matches never overlap.
+    pub hits: Vec<bm.doc.Span> = []
+    pub at: u64 = 0
+    /// Where the search starts when the query changes.
+    priv origin: u64 = 0
+    /// The editor selection that shows the active match.
+    priv picked: Option<ui.doc.Selection> = .None
+}
+
+pub fn find_bar_id() -> ui.Id { ui.key("root").child("body").child("lower").child("main").child("panes").child("source").child("find").child("bar") }
+pub fn find_field_id() -> ui.Id { find_bar_id().child("query") }
+
+pub fn find_all(text: str, query: str, exact: bool) -> Vec<bm.doc.Span> {
+    let out: Vec<bm.doc.Span> = []
+    if query.is_empty() { return out }
+    if !exact && !is_ascii(query) { return find_folded(text, query) }
+    let from: u64 = 0
+    loop {
+        let hit: Option<u64> = if exact { try text.find_from(query, from) } else { try std.text.find_fold_from(text, query, from) }
+        let .Some(start) = hit else { break }
+        from = start + query.len()
+        out.push(bm.doc.Span { start, end: from })
+    }
+    out
+}
+
+priv fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+/// A letter and its other case can have different byte lengths, so this compares scalars.
+priv fn find_folded(text: str, query: str) -> Vec<bm.doc.Span> {
+    let want: Vec<std.text.Char> = []
+    for c in query.chars() { want.push(std.text.fold_char(c)) }
+    let out: Vec<bm.doc.Span> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let at = start
+        let n: u64 = 0
+        while n < want.len() && at < text.len() {
+            let d = std.text.decode_char(text, at)
+            if std.text.fold_char(d.c) != want[n] { break }
+            at += d.len
+            n += 1
+        }
+        if n == want.len() {
+            out.push(bm.doc.Span { start, end: at })
+            start = at
+        } else {
+            start += std.text.decode_char(text, start).len
+        }
+    }
+    out
+}
+
+/// The first match that starts at or after `at`, or the number of matches.
+pub fn hit_from(hits: Vec<bm.doc.Span>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = hits.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if hits[mid].start < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Find.label(f: Find) -> str {
+    if f.query.is_empty() { "" } else if f.hits.is_empty() { "No matches" } else { "${f.at + 1} of ${f.hits.len()}" }
+}
+
+/// Opens the bar. A selection on one line becomes the query. Preview mode has no editor, so
+/// the window changes to Split mode.
+fn Shell.open_find(mut s: Shell, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    s.clear_resizing()
+    if s.mode is .Preview {
+        s.mode = .Split
+        s.prepare()
+    }
+    let picked = s.note.editor.selected()
+    let next = Find { query: s.last_query.clone() }
+    if s.find is .Some(f) {
+        next.query = f.query.clone()
+        next.exact = f.exact
+    }
+    if !picked.is_empty() && !picked.contains("\n") && (s.find is .None || s.note.editor.focused) { next.query = picked }
+    s.last_query = next.query.clone()
+    s.find = .Some(move next)
+    s.refresh_find()
+    s.relaid = true
+    s.select_query = true
+    cmds.focus(find_field_id())
+}
+
+/// The selection stays, so the editor continues at the active match.
+fn Shell.close_find(mut s: Shell) {
+    s.find = .None
+    s.select_query = false
+    s.relaid = true
+}
+
+/// Searches again after the text changed. The view does not move, because the user types.
+fn Shell.refresh_find(mut s: Shell) {
+    let .Some(f) = std.mem.replace(mut s.find, .None) else { return }
+    f.origin = s.note.editor.range().0
+    f.picked = .None
+    f.search(s.note.editor.text())
+    s.find = .Some(move f)
+}
+
+/// Finds all matches and makes the first one after `origin` active.
+priv fn Find.search(mut f: Find, text: str) {
+    f.hits = find_all(text, f.query, f.exact)
+    let ix = hit_from(f.hits, f.origin)
+    f.at = if ix < f.hits.len() { ix } else { 0 }
+}
+
+/// Searches for a new query from the place where the search started.
+fn Shell.seek(mut s: Shell, query: str, exact: bool) {
+    let .Some(f) = std.mem.replace(mut s.find, .None) else { return }
+    s.select_query = false
+    s.last_query = query.clone()
+    if !(f.picked is .Some(p) && p == s.note.editor.sel) { f.origin = s.note.editor.range().0 }
+    f.query = query.clone()
+    f.exact = exact
+    f.search(s.note.editor.text())
+    let to = if f.hits.is_empty() { bm.doc.Span { start: f.origin, end: f.origin } } else { f.hits[f.at] }
+    s.pick(move f, to)
+}
+
+/// Goes to the next or the previous match and wraps at the ends. When the caret is not on the
+/// active match, the search continues from the caret.
+fn Shell.step_find(mut s: Shell, forward: bool) {
+    let .Some(f) = std.mem.replace(mut s.find, .None) else { return }
+    let n = f.hits.len()
+    if n == 0 {
+        s.find = .Some(move f)
+        return
+    }
+    let (lo, hi) = s.note.editor.range()
+    let on = (f.picked is .Some(p) && p == s.note.editor.sel) || (f.hits[f.at].start == lo && f.hits[f.at].end == hi)
+    f.at = if on {
+        if forward { (f.at + 1) % n } else { (f.at + n - 1) % n }
+    } else {
+        let ix = hit_from(f.hits, lo)
+        if forward { ix % n } else { (ix + n - 1) % n }
+    }
+    f.origin = f.hits[f.at].start
+    let to = f.hits[f.at]
+    s.pick(move f, to)
+}
+
+/// Selects a match in the editor and puts the search back.
+priv fn Shell.pick(mut s: Shell, move f: Find, to: bm.doc.Span) {
+    s.note.editor.select(to.start, to.end)
+    f.picked = .Some(s.note.editor.sel)
+    s.find = .Some(move f)
+    s.reveal = true
+}
+
+pub fn find_height(s: Shell) -> f32 { if s.find is .Some(_) { FIND_H * s.ui_scale() } else { 0.0 } }
+
+pub fn draw_find_bar(s: Shell, mut v: ui.View<Msg>, f: Find, k: Look, width: f32) {
+    let us = s.ui_scale()
+    let height = find_height(s)
+    let any = !f.hits.is_empty()
+    v.col("find", ui.Box { w: .Fixed(width), h: .Fixed(height), style: v.style(ui.Style { bg: .Some(k.panel) }) }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(height - 1.0), gap: 4.0 * us, align: .Center, pad: ui.Insets.xy(8.0 * us, 0.0) }) { mut v =>
+            let missing = !any && !f.query.is_empty()
+            let font = ui.Font.sized(13.0 * us, ui.FACE_REGULAR)
+            let style = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), border: .Some(if missing { k.danger } else { k.border }), border_w: 1.0, radius: 6.0 * us, pad: ui.Insets.xy(8.0 * us, 0.0), font })
+            v.field("query", "Find in note", f.query, ui.FieldSpec { h: .Fixed(26.0 * us), font: .Some(font), style }) { move text => .FindQuery(move text) }
+            v.on_key(.Enter, ui.Mods {}, .FindStep { forward: true, click: false })
+            v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { forward: false, click: false })
+            v.on_key(.Escape, ui.Mods {}, .CloseFind)
+            let label = f.label()
+            // A narrow pane keeps the room for the query.
+            if !label.is_empty() && width >= 280.0 * us {
+                let ink = v.style(ui.Style { color: .Some(if any { k.muted } else { k.danger }), font: ui.Font { tabular_digits: true, ..ui.Font.sized(12.0 * us, ui.FACE_REGULAR) } })
+                v.row("count", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0 * us, 0.0) }) { mut v => v.text("text", label, ink) }
+            }
+            find_button(mut v, k, us, FindButton { key: "case", label: "Aa", tip: "Match case", on: f.exact }, .FindCase)
+            find_button(mut v, k, us, FindButton { key: "prev", symbol: "chevron.up", tip: "Previous match", enabled: any }, .FindStep { forward: false, click: true })
+            find_button(mut v, k, us, FindButton { key: "next", symbol: "chevron.down", tip: "Next match", enabled: any }, .FindStep { forward: true, click: true })
+            find_button(mut v, k, us, FindButton { key: "close", symbol: "xmark", tip: "Close Find" }, .CloseFind)
+        }
+        v.rect("edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(k.border) }) })
+    }
+}
+
+priv struct FindButton {
+    key: str
+    symbol: str = ""
+    label: str = ""
+    tip: str
+    on: bool = false
+    enabled: bool = true
+}
+
+priv fn find_button(mut v: ui.View<Msg>, k: Look, us: f32, b: FindButton, move msg: Msg) {
+    let bg = if b.on { wash(k.panel, k.accent, 0.22) } else { k.panel }
+    let ink = if !b.enabled { k.faint } else if b.on { k.text } else { k.muted }
+    let style = v.style(ui.Style {
+        radius: 5.0 * us
+        bg: .Some(bg)
+        hover_bg: .Some(if b.enabled { k.hover_on(bg) } else { bg })
+        pressed_bg: .Some(if b.enabled { k.press_on(bg) } else { bg })
+        border: .Some(if b.on { k.accent } else { bg })
+        hover_border: .Some(if !b.enabled { bg } else if b.on { k.accent } else { k.hover_border() })
+        border_w: 1.0
+    })
+    v.row(b.key, ui.Box { w: .Fixed(26.0 * us), h: .Fixed(24.0 * us), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        if b.symbol.is_empty() {
+            v.text("label", b.label, v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.5 * us, ui.FACE_MEDIUM) }))
+        } else {
+            v.system_symbol("icon", b.symbol, 14.0 * us, 11.0 * us, 2, .Color { color: ink })
+        }
+    }
+    v.describe(if !b.enabled { ui.DISABLED } else if b.on { ui.SELECTED } else { 0 }, b.tip)
+}

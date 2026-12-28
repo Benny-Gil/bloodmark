@@ -12,14 +12,16 @@ priv layer Desk.InFile: Desk needs { std.sys.Fs } {
     fn open_url(url: str) -> bool { is_web_url(url) && (try std.sys.write_text("/url", url)).is_ok() }
     fn pick_folder() -> Option<str> { let text: Option<str> = try std.sys.Fs.read_text("/picked_dir"); text }
     fn home_dir() -> Option<str> { .Some("/home/user") }
+    fn read_prefs() -> Option<str> { let text: Option<str> = try std.sys.Fs.read_text("/prefs.txt"); text }
+    fn write_prefs(text: str) -> bool { (try std.sys.write_text("/prefs.txt", text)).is_ok() }
 }
 
-priv struct PendingTimer {
+struct PendingTimer {
     due_ms: u64
     msg: Msg
 }
 
-priv struct Rig {
+struct Rig {
     s: Shell
     /// The messages of one input. `ui` cannot call an `on` function that needs a service, so
     /// the rig collects the messages first and then applies them.
@@ -44,15 +46,22 @@ priv fn open_rig(text: str) -> Rig needs { std.sys.Fs } fails { std.sys.IoError 
     r
 }
 
-priv fn Rig.frame(mut r: Rig) {
+fn Rig.frame(mut r: Rig) {
     // The second frame uses the text widths that the first one measured.
     r.w.invalidate()
     let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, draw)
     r.w.invalidate()
     let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+    // `main` does this after each turn.
+    for _ in 0..6 {
+        if !settle(mut r.w, mut r.s) { return }
+        r.w.invalidate()
+        let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+    }
+    assert false
 }
 
-priv fn Rig.input(mut r: Rig, ev: ui.Input) needs { std.sys.Fs } {
+fn Rig.input(mut r: Rig, ev: ui.Input) needs { std.sys.Fs } {
     let s: view Shell = r.s
     r.w.input_with(mut r.out, ev, { _, mut v => draw(s, mut v) }) { mut out, move msg, move cmds =>
         out.push(move msg)
@@ -64,7 +73,7 @@ priv fn Rig.input(mut r: Rig, ev: ui.Input) needs { std.sys.Fs } {
 }
 
 /// Applies a message and its commands, as `ui.app.Runner` does.
-priv fn Rig.apply(mut r: Rig, move msg: Msg) needs { std.sys.Fs } {
+fn Rig.apply(mut r: Rig, move msg: Msg) needs { std.sys.Fs } {
     let cmds = ui.Cmds.new<Msg>()
     provide { Desk.InFile } { on(mut r.s, move msg, mut cmds) }
     r.frame()
@@ -78,7 +87,7 @@ priv fn Rig.apply(mut r: Rig, move msg: Msg) needs { std.sys.Fs } {
     }
 }
 
-priv fn Rig.advance_ms(mut r: Rig, dt_ms: u64) needs { std.sys.Fs } {
+fn Rig.advance_ms(mut r: Rig, dt_ms: u64) needs { std.sys.Fs } {
     r.now_ms += dt_ms
     let due: Vec<Msg> = []
     let kept: Vec<PendingTimer> = []
@@ -90,23 +99,23 @@ priv fn Rig.advance_ms(mut r: Rig, dt_ms: u64) needs { std.sys.Fs } {
     for msg in move due { r.apply(move msg) }
 }
 
-priv fn Rig.key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { std.sys.Fs } { r.input(.Key { key, mods }) }
-priv fn Rig.cmd(mut r: Rig, ch: u32) needs { std.sys.Fs } { r.key(.Char { ch }, ui.Mods { cmd: true }) }
+fn Rig.key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { std.sys.Fs } { r.input(.Key { key, mods }) }
+fn Rig.cmd(mut r: Rig, ch: u32) needs { std.sys.Fs } { r.key(.Char { ch }, ui.Mods { cmd: true }) }
 
-priv fn Rig.click_at(mut r: Rig, x: f32, y: f32) needs { std.sys.Fs } {
+fn Rig.click_at(mut r: Rig, x: f32, y: f32) needs { std.sys.Fs } {
     r.input(.Move { x, y })
     r.input(.Down { x, y })
     r.input(.Up { x, y })
 }
 
 /// Clicks the middle of a node. Returns false when the node is not on the screen.
-priv fn Rig.click(mut r: Rig, id: ui.Id) -> bool needs { std.sys.Fs } {
+fn Rig.click(mut r: Rig, id: ui.Id) -> bool needs { std.sys.Fs } {
     let .Some(at) = r.w.rect_of(id) else { return false }
     r.click_at(at.x + at.w / 2.0, at.y + at.h / 2.0)
     true
 }
 
-priv fn Rig.type_text(mut r: Rig, text: str) needs { std.sys.Fs } {
+fn Rig.type_text(mut r: Rig, text: str) needs { std.sys.Fs } {
     for c in text.chars() {
         if c == ' ' {
             r.key(.Space)
@@ -118,9 +127,9 @@ priv fn Rig.type_text(mut r: Rig, text: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn Rig.shows(r: Rig, id: ui.Id) -> bool { r.w.rect_of(id) is .Some(_) }
-priv fn Rig.text(r: Rig) -> str { r.s.note.editor.text().to_owned() }
-priv fn Rig.focus_editor(mut r: Rig) needs { std.sys.Fs } {
+fn Rig.shows(r: Rig, id: ui.Id) -> bool { r.w.rect_of(id) is .Some(_) }
+fn Rig.text(r: Rig) -> str { r.s.note.editor.text().to_owned() }
+fn Rig.focus_editor(mut r: Rig) needs { std.sys.Fs } {
     let _ = r.click(editor_id())
     r.cmd('a')
     r.key(.Right)
@@ -641,9 +650,8 @@ test "a heading link scrolls the editor and the preview" {
         let r = open_rig(text)?
         send(mut r, .Follow { from: "welcome.md", target: "", heading: .Some("deep part") })
         assert r.s.note.editor.scroll > 1000.0
-        let .Some(ix) = r.s.jump else { assert false; return }
-        assert scroll_to_block(mut r.w, r.s, ix)
-        r.frame()
+        assert r.s.jump is .None
+        let .Some(ix) = r.s.doc.blocks.find_index({ b => b.kind is .Heading { slug, .. } && slug == "deep-part" }) else { assert false; return }
         assert r.w.rect_of(preview_id(r.s)) is .Some(area) && r.w.rect_of(block(r.s, ix)) is .Some(b) && b.y > area.y && b.y < area.y + 40.0
     }
 }

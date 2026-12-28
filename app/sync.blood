@@ -1,0 +1,214 @@
+/// The work that needs the scene of the last frame: reveal a match, follow a heading, and keep
+/// the two panes of Split mode at the same place in the note.
+namespace bm.app
+
+/// A scroll difference below this is a rounding error.
+priv const MOVED: f32 = 0.5
+/// The space between the top of the preview and a block that is at the top.
+priv const LEAD: f32 = 12.0
+
+/// The scroll offsets after the last alignment. The pane that differs from its value is the
+/// pane that the user moved. The program stores its own moves here, so they cannot come back
+/// as input.
+@derive(Copy, Eq, Show)
+pub struct Aligned {
+    pub editor: f32
+    pub preview: f32
+}
+
+/// One place of the note in the content of each pane.
+@derive(Copy, Eq, Show)
+pub struct Anchor {
+    pub editor: f32
+    pub preview: f32
+}
+
+/// The scroll limits and the anchors of both panes. Anchors go down the note.
+pub struct ScrollMap {
+    pub anchors: Vec<Anchor>
+    pub editor_most: f32
+    pub editor_view: f32
+    pub preview_most: f32
+}
+
+/// The place in the preview content for a place in the editor content.
+pub fn ScrollMap.place(m: ScrollMap, y: f32) -> f32 {
+    let lo: u64 = 0
+    let hi = m.anchors.len()
+    if hi == 0 { return if m.editor_most > 0.0 { y / m.editor_most * m.preview_most } else { 0.0 } }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if m.anchors[mid].editor <= y { lo = mid } else { hi = mid }
+    }
+    let a = m.anchors[lo]
+    if lo + 1 >= m.anchors.len() { return a.preview }
+    let b = m.anchors[lo + 1]
+    let span = b.editor - a.editor
+    if span <= 0.0 { return a.preview }
+    a.preview + bound((y - a.editor) / span, 1.0) * (b.preview - a.preview)
+}
+
+/// The preview offset for an editor offset. The last screen of the editor also closes the
+/// remaining distance, so both panes reach their ends together.
+pub fn ScrollMap.to_preview(m: ScrollMap, editor: f32) -> f32 {
+    let top = bound(m.place(editor), m.preview_most)
+    let zone = if m.editor_view < m.editor_most { m.editor_view } else { m.editor_most }
+    let left = m.editor_most - editor
+    if zone <= 0.0 || left >= zone { return top }
+    top + (1.0 - bound(left / zone, 1.0)) * (m.preview_most - top)
+}
+
+/// The inverse of `to_preview`, which never goes down.
+pub fn ScrollMap.to_editor(m: ScrollMap, preview: f32) -> f32 {
+    if preview <= 0.0 { return 0.0 }
+    if preview >= m.preview_most { return m.editor_most }
+    let lo: f32 = 0.0
+    let hi = m.editor_most
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0
+        if m.to_preview(mid) < preview { lo = mid } else { hi = mid }
+    }
+    hi
+}
+
+/// A match or an edit can leave the panes at different places. This difference goes away
+/// during one screen of scrolling, so a small scroll does not cause a jump.
+pub fn ScrollMap.preview_after(m: ScrollMap, was: Option<Aligned>, editor: f32) -> f32 {
+    let to = m.to_preview(editor)
+    if editor <= 0.0 || editor >= m.editor_most { return to }
+    let .Some(w) = was else { return to }
+    bound(to + (w.preview - m.to_preview(w.editor)) * rest(editor - w.editor, m.editor_view), m.preview_most)
+}
+
+pub fn ScrollMap.editor_after(m: ScrollMap, was: Option<Aligned>, preview: f32) -> f32 {
+    let to = m.to_editor(preview)
+    if preview <= 0.0 || preview >= m.preview_most { return to }
+    let .Some(w) = was else { return to }
+    bound(to + (w.editor - m.to_editor(w.preview)) * rest(preview - w.preview, m.editor_view), m.editor_most)
+}
+
+/// The part of a difference that stays after a scroll by `moved`.
+priv fn rest(moved: f32, view: f32) -> f32 {
+    let far = if moved < 0.0 { -moved } else { moved }
+    if view > 0.0 { 1.0 - bound(far / view, 1.0) } else { 0.0 }
+}
+
+priv fn bound(x: f32, most: f32) -> f32 { if x > most { most } else if x > 0.0 { x } else { 0.0 } }
+
+/// Call this after each turn of the window. Returns true when the window needs one more turn.
+pub fn settle(mut w: ui.Scene<Msg>, mut s: Shell) -> bool {
+    if s.relaid {
+        // The scene still shows the old layout.
+        s.relaid = false
+        return true
+    }
+    let again = false
+    if s.select_query && s.find is .Some(f) && w.focused() == find_field_id() {
+        s.select_query = false
+        let _ = w.eph.select(find_field_id(), 0, f.query.len().to_u32())
+        again = true
+    }
+    if s.mode is .Preview {
+        s.reveal = false
+        return follow_jump(mut w, mut s) || again
+    }
+    let .Some(grid) = drawn_grid(w, s) else { return again }
+    let show: Option<u64> = .None
+    if s.reveal {
+        s.reveal = false
+        s.note.editor.ensure_visible(grid)
+        show = .Some(s.note.editor.range().0)
+        again = true
+    }
+    if s.jump is .Some(_) { return follow_jump(mut w, mut s) || again }
+    if s.mode is .Split && align(mut w, mut s, grid, show) { again = true }
+    if again { w.invalidate() }
+    again
+}
+
+priv fn follow_jump(mut w: ui.Scene<Msg>, mut s: Shell) -> bool {
+    let .Some(block) = s.jump else { return false }
+    // The first turn draws the new note, and the second turn can scroll it.
+    let done = s.jump_tries > 2 || s.mode is .Edit
+    if scroll_to_block(mut w, s, block) { done = true }
+    s.jump_tries += 1
+    if done {
+        s.jump = .None
+        s.jump_tries = 0
+        if !(s.mode is .Edit) {
+            s.aligned = .Some(Aligned { editor: s.note.editor.scroll, preview: w.eph.scroll_of(preview_id(s)) })
+        }
+    }
+    true
+}
+
+/// Moves the pane that the user did not move. `show` is an offset that the preview must show.
+priv fn align(mut w: ui.Scene<Msg>, mut s: Shell, grid: Grid, show: Option<u64>) -> bool {
+    let area = preview_id(s)
+    let .Some(range) = w.scroll_range_for(area.bits) else { return false }
+    let editor = s.note.editor.scroll
+    let preview = bound(w.eph.scroll_at(area, w.now_ns).x, range.most)
+    let editor_led = true
+    if s.aligned is .Some(was) {
+        editor_led = far(editor, was.editor)
+        if !editor_led && !far(preview, was.preview) && show is .None { return false }
+        if !editor_led && was.preview > range.most + MOVED {
+            // The content got shorter and pushed the preview up. The user did not scroll.
+            s.aligned = .Some(Aligned { editor, preview })
+            return false
+        }
+    }
+    s.note.editor.fit(grid)
+    let .Some(map) = scroll_map(w, s, grid, range.most) else { return false }
+    if !editor_led && show is .None {
+        s.note.editor.scroll = map.editor_after(s.aligned, preview)
+        s.aligned = .Some(Aligned { editor: s.note.editor.scroll, preview })
+        return true
+    }
+    let to = if editor_led { map.preview_after(s.aligned, editor) } else { preview }
+    if show is .Some(at) {
+        let y = map.place(s.note.editor.row_of(at).to_f32() * grid.line_h)
+        if y < to || y > to + range.height - 4.0 * grid.line_h { to = bound(y - range.height / 3.0, range.most) }
+    }
+    if far(to, preview) {
+        let _ = w.eph.pan(area, to - preview, range.most, range.height, w.now_ns, .None)
+        w.scroll_moved = true
+    }
+    s.aligned = .Some(Aligned { editor, preview: to })
+    true
+}
+
+priv fn far(a: f32, b: f32) -> bool { a - b > MOVED || b - a > MOVED }
+
+/// Reads the block positions in one pass, because `Scene.rect_of` searches all nodes.
+priv fn scroll_map(w: ui.Scene<Msg>, s: Shell, grid: Grid, preview_most: f32) -> Option<ScrollMap> {
+    let doc = preview_id(s).child("doc")
+    let e: view Editor = s.note.editor
+    let anchors: Vec<Anchor> = [Anchor { editor: 0.0, preview: 0.0 }]
+    let top: Option<f32> = .None
+    let next: u64 = 0
+    for i in 0..w.slab.v.decl.len() {
+        if i >= w.slab.shown.presented.len() || next >= s.doc.blocks.len() { break }
+        let id = w.slab.v.decl.id[i]
+        let .Some(zero) = top else {
+            if id == doc { top = .Some(w.slab.shown.presented[i].y) }
+            continue
+        }
+        if id != doc.index(next) { continue }
+        let row = e.row_of(s.doc.blocks[next].span.start)
+        let y = w.slab.shown.presented[i].y - zero - LEAD
+        if row > 0 { anchors.push(Anchor { editor: row.to_f32() * grid.line_h, preview: if y > 0.0 { y } else { 0.0 } }) }
+        next += 1
+    }
+    if top is .None { return .None }
+    let end = e.rows.len().to_f32() * grid.line_h
+    let last = anchors[anchors.len() - 1]
+    if end > last.editor && next > 0 {
+        let below = preview_most + pane_height(w, s)
+        anchors.push(Anchor { editor: end, preview: if below > last.preview { below } else { last.preview } })
+    }
+    let editor_most = e.most_scroll(grid)
+    .Some(ScrollMap { anchors, editor_most, editor_view: grid.height, preview_most })
+}
+
+priv fn pane_height(w: ui.Scene<Msg>, s: Shell) -> f32 { if w.rect_of(preview_id(s)) is .Some(r) { r.h } else { 0.0 } }

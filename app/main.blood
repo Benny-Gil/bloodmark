@@ -4,27 +4,26 @@ namespace bm.app
 
 priv const POLL_EVERY_MS: i64 = 1000
 
-priv struct Options {
-    path: Option<str> = .None
-    mode: Mode = .Split
-    dark: bool = true
-    font_size: u64 = DEFAULT_FONT_SIZE
-    ui_scale_pct: u64 = DEFAULT_UI_SCALE_PCT
-    split_ratio: f32 = DEFAULT_SPLIT_RATIO
-    sidebar_w: f32 = DEFAULT_SIDEBAR_W
+/// A `.None` means that the command line does not have the flag.
+pub struct Options {
+    pub path: Option<str> = .None
+    pub mode: Option<Mode> = .None
+    pub dark: Option<bool> = .None
+    pub font_size: Option<u64> = .None
+    pub ui_scale_pct: Option<u64> = .None
+    pub split_ratio: Option<f32> = .None
+    pub sidebar_w: Option<f32> = .None
+    /// Opens Find with this query.
+    pub find: Option<str> = .None
+    pub headless: bool = false
 }
 
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.Host } {
         let opts = parse_args(std.os.args())
-        let s = start(opts.path)
-        s.mode = opts.mode
-        s.font_size = opts.font_size
-        s.ui_scale_pct = opts.ui_scale_pct
-        s.split_ratio = opts.split_ratio
-        s.sidebar_w = opts.sidebar_w
-        if !opts.dark { s.dark = false }
-        if !opts.dark || opts.ui_scale_pct != DEFAULT_UI_SCALE_PCT || opts.split_ratio != DEFAULT_SPLIT_RATIO || opts.sidebar_w != DEFAULT_SIDEBAR_W || opts.mode != .Split { s.prepare() }
+        // A render to a file must not depend on the user, and must not change the settings.
+        let keep = !opts.headless
+        let s = launch(opts, provide { Desk.Live(0, keep) } { Prefs.parse(Desk.read_prefs() ?? "") })
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         r.font(FACE_ITALIC, "HelveticaNeue-Italic")
@@ -33,30 +32,44 @@ pub fn main() -> u8 {
         loop {
             let host = r.window_handle(ui.app.MAIN)
             let more = r.next(mut s, declare_window, { _, s, mut v => draw(s, mut v) }) { mut s, move msg, mut cmds =>
-                provide { Desk.Live(host) } { on(mut s, move msg, mut cmds) }
+                provide { Desk.Live(host, keep) } { on(mut s, move msg, mut cmds) }
             }
             if r.has_open_error(ui.app.MAIN) { return 2 }
             if !more { return 0 }
             if r.find_slot(ui.app.MAIN) is .Some(ix) {
-                let need_jump = s.jump is .Some(_)
+                let again = false
                 if r.take_slot(ix) is .Some(slot) {
                     let _ = slot.sh.set_cursor(desired_cursor(s, slot.session.scene))
-                    if s.jump is .Some(block) {
-                        // The first turn draws the new note, and the second turn can scroll it.
-                        let done = s.jump_tries > 2 || s.mode is .Edit
-                        if scroll_to_block(mut slot.session.scene, s, block) { done = true }
-                        s.jump_tries += 1
-                        if done {
-                            s.jump = .None
-                            s.jump_tries = 0
-                        }
-                    }
+                    again = settle(mut slot.session.scene, mut s)
                     r.restore_slot(ix, move slot)
                 }
-                if need_jump { r.wake_now() }
+                if again { r.wake_now() }
             }
         }
     }
+}
+
+/// Opens the first window state. A flag wins over a saved setting, and a saved setting wins
+/// over the default.
+pub fn launch(opts: Options, saved: Prefs) -> Shell needs { std.sys.Fs } {
+    let s = start(opts.path, saved)
+    s.mode = opts.mode ?? saved.mode ?? .Split
+    s.dark = opts.dark ?? saved.dark ?? true
+    s.font_size = opts.font_size ?? saved.font_size ?? DEFAULT_FONT_SIZE
+    s.ui_scale_pct = opts.ui_scale_pct ?? saved.ui_scale_pct ?? DEFAULT_UI_SCALE_PCT
+    s.split_ratio = opts.split_ratio ?? saved.split_ratio ?? DEFAULT_SPLIT_RATIO
+    s.sidebar_w = opts.sidebar_w ?? saved.sidebar_w ?? DEFAULT_SIDEBAR_W
+    s.sidebar = saved.sidebar ?? true
+    // Only a later change goes to the file, so a flag stays a setting of this launch.
+    s.prefs_saved = Prefs { vault: saved.vault.clone(), note: saved.note.clone(), ..s.prefs() }
+    s.prefs_seen = s.prefs_saved.clone()
+    s.prepare()
+    if opts.find is .Some(query) {
+        let cmds = ui.Cmds.new<Msg>()
+        s.open_find(mut cmds)
+        s.seek(query, false)
+    }
+    s
 }
 
 priv fn declare_window(s: Shell, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
@@ -84,38 +97,43 @@ priv fn declare_window(s: Shell, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 }
 
 /// Ignores the flags of the `ui` host, such as `--headless-render <png>`.
-priv fn parse_args(args: Vec<str>) -> Options {
+pub fn parse_args(args: Vec<str>) -> Options {
     let out = Options {}
     let i: u64 = 0
     while i < args.len() {
         let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
         match args[i] {
-            "--headless-render" | "--frames" => i += 1
+            "--headless-render" => {
+                out.headless = true
+                i += 1
+            }
+            "--frames" => i += 1
+            "--find" => {
+                if !next.is_empty() { out.find = .Some(next) }
+                i += 1
+            }
             "--mode" => {
-                out.mode = match next { "edit" => .Edit, "preview" => .Preview, _ => .Split }
+                out.mode = .Some(match next { "edit" => .Edit, "preview" => .Preview, _ => .Split })
                 i += 1
             }
             "--theme" => {
-                out.dark = next != "light"
+                out.dark = .Some(next != "light")
                 i += 1
             }
             "--font-size" => {
-                if (try std.num.parse_u64(next)).ok() is .Some(n) { out.font_size = clamp_font_size(n) }
+                if (try std.num.parse_u64(next)).ok() is .Some(n) { out.font_size = .Some(clamp_font_size(n)) }
                 i += 1
             }
             "--ui-scale" => {
-                if (try std.num.parse_u64(next)).ok() is .Some(n) { out.ui_scale_pct = clamp_ui_scale(n) }
+                if (try std.num.parse_u64(next)).ok() is .Some(n) { out.ui_scale_pct = .Some(clamp_ui_scale(n)) }
                 i += 1
             }
             "--split" => {
-                if (try std.num.parse_u64(next)).ok() is .Some(n) {
-                    let ratio = n.to_f32() / 100.0
-                    out.split_ratio = if ratio < MIN_SPLIT_RATIO { MIN_SPLIT_RATIO } else if ratio > MAX_SPLIT_RATIO { MAX_SPLIT_RATIO } else { ratio }
-                }
+                if (try std.num.parse_u64(next)).ok() is .Some(n) { out.split_ratio = .Some(clamp_ratio(n.to_f32() / 100.0)) }
                 i += 1
             }
             "--sidebar-width" => {
-                if (try std.num.parse_u64(next)).ok() is .Some(n) { out.sidebar_w = clamp_sidebar_base(n.to_f32()) }
+                if (try std.num.parse_u64(next)).ok() is .Some(n) { out.sidebar_w = .Some(clamp_sidebar_base(n.to_f32())) }
                 i += 1
             }
             _ => if !args[i].starts_with("-") && out.path is .None { out.path = .Some(args[i].clone()) }
@@ -125,9 +143,16 @@ priv fn parse_args(args: Vec<str>) -> Options {
     out
 }
 
-/// Opens the vault or the note at `path`. Without a path it opens `samples`, or the
-/// welcome text when there is no such folder.
-pub fn start(path: Option<str>) -> Shell needs { std.sys.Fs } {
+/// Opens the vault or the note at `path`. Without a path it opens the last vault, then
+/// `samples`, or the welcome text when there is no such folder.
+pub fn start(path: Option<str>, saved: Prefs = Prefs {}) -> Shell needs { std.sys.Fs } {
+    if path is .None && saved.vault is .Some(root) && is_folder(root) {
+        let last = try bm.vault.scan_vault(root)
+        if move last is .Ok(vault) {
+            let known = saved.note is .Some(rel) && vault.entries.any({ e => e.is_note() && e.rel == rel })
+            return open_first(move vault, if known { saved.note.clone() } else { .None })
+        }
+    }
     let wanted = trim_trailing_slash(path ?? "samples")
     let (root, single_rel) = open_target(wanted)
     let scanned = try bm.vault.scan_vault(root)
@@ -137,18 +162,25 @@ pub fn start(path: Option<str>) -> Shell needs { std.sys.Fs } {
             if path is .Some(p) { s.status = "Bloodmark cannot open $p." }
             s
         }
-        .Ok(vault) => {
-            let first = if single_rel is .Some(r) { Option.Some(r) } else { first_note(vault) }
-            let s = Shell.new(move vault, Note.new("", ""))
-            if first is .Some(rel) {
-                let _ = s.open(rel)
-            } else {
-                s.status = "This folder has no notes yet. Use + Note or + Folder to create one."
-            }
-            s.prime_poll_dirs()
-            s
-        }
+        .Ok(vault) => open_first(move vault, single_rel)
     }
+}
+
+/// Shows `rel`, or the first note of the vault.
+priv fn open_first(move vault: bm.vault.Vault, rel: Option<str>) -> Shell needs { std.sys.Fs } {
+    let first = if rel is .Some(r) { Option.Some(r.clone()) } else { first_note(vault) }
+    let s = Shell.new(move vault, Note.new("", ""))
+    if first is .Some(r) {
+        let _ = s.open(r)
+    } else {
+        s.status = "This folder has no notes yet. Use + Note or + Folder to create one."
+    }
+    s.prime_poll_dirs()
+    s
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) && st.kind is .Dir
 }
 
 pub fn trim_trailing_slash(raw: str) -> str {

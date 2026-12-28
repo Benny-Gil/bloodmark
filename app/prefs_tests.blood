@@ -1,0 +1,121 @@
+/// Settings between launches, on a memory disk. `Desk.InFile` keeps them in `/prefs.txt`.
+namespace bm.app
+
+priv fn full_prefs() -> Prefs {
+    Prefs {
+        dark: .Some(false)
+        font_size: .Some(18)
+        ui_scale_pct: .Some(120)
+        mode: .Some(.Preview)
+        sidebar: .Some(false)
+        sidebar_w: .Some(301.5)
+        split_ratio: .Some(0.37)
+        vault: .Some("/v/a = b")
+        note: .Some("deep/inner.md")
+    }
+}
+
+priv fn disk_prefs() -> Prefs needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { Prefs.parse(std.sys.Fs.read_text("/prefs.txt")?) }
+
+test "settings survive a round trip, and an empty record writes nothing" {
+    let p = full_prefs()
+    assert Prefs.parse(p.to_text()) == p
+    assert Prefs {}.to_text() == "" && Prefs.parse("") == Prefs {}
+    assert Prefs.parse("theme=light\r\nmode=edit\r\n") == Prefs { dark: .Some(false), mode: .Some(.Edit) }
+    // A line break in a path cannot add a line to the file.
+    let odd = Prefs { vault: .Some("/v\ntheme=light"), ..Prefs {} }
+    assert Prefs.parse(odd.to_text()) == Prefs {}
+}
+
+test "bad lines give no setting and numbers stay in their limits" {
+    let p = Prefs.parse("theme=blue\nfont_size=big\nmode\n=\n\u{0}\nsidebar=1\nsplit_ratio=nan\nsidebar_w=inf\nlast_vault=relative\nlast_note=photo.png\nfuture=1")
+    assert p == Prefs {}
+    let far = Prefs.parse("font_size=900\nui_scale_pct=1\nsplit_ratio=7\nsidebar_w=-5")
+    assert far == Prefs { font_size: .Some(MAX_FONT_SIZE), ui_scale_pct: .Some(MIN_UI_SCALE_PCT), split_ratio: .Some(MAX_SPLIT_RATIO), sidebar_w: .Some(MIN_SIDEBAR_W) }
+}
+
+test "the settings file follows the convention of each system" {
+    let home: Option<str> = .Some("/h")
+    assert prefs_path(true, home, .Some("/x")) == .Some("/h/Library/Application Support/Bloodmark/prefs.txt")
+    assert prefs_path(false, home, .Some("/x")) == .Some("/x/bloodmark/prefs.txt")
+    assert prefs_path(false, home, .None) == .Some("/h/.config/bloodmark/prefs.txt")
+    assert prefs_path(false, home, .Some("")) == .Some("/h/.config/bloodmark/prefs.txt")
+    assert prefs_path(true, .None, .None) is .None && prefs_path(true, .Some(""), .None) is .None
+}
+
+test "a launch uses the saved settings, and each flag wins over them" {
+    provide { std.sys.MemFs } {
+        let _ = open_rig("text")?
+        let saved = Prefs { vault: .Some("/v"), ..full_prefs() }
+        let s = launch(parse_args([]), saved)
+        assert s.vault.root == "/v" && s.note.rel == "deep/inner.md"
+        assert !s.dark && s.font_size == 18 && s.ui_scale_pct == 120 && s.mode == .Preview
+        assert !s.sidebar && s.sidebar_w == 301.5 && s.split_ratio == 0.37
+
+        let args: Vec<str> = ["/v/other.md", "--theme", "dark", "--mode", "edit", "--font-size", "12", "--ui-scale", "90", "--split", "60", "--sidebar-width", "200"]
+        let f = launch(parse_args(args), saved)
+        assert f.note.rel == "other.md"
+        assert f.dark && f.font_size == 12 && f.ui_scale_pct == 90 && f.mode == .Edit
+        assert f.sidebar_w == 200.0 && f.split_ratio == 0.6
+        // A flag with the default value also wins.
+        assert launch(parse_args(["--font-size", "15"]), saved).font_size == 15
+        assert launch(parse_args(["--font-size", "x"]), saved).font_size == 18
+    }
+}
+
+test "a missing vault or note falls back without an error" {
+    provide { std.sys.MemFs } {
+        let _ = open_rig("text")?
+        let gone = launch(parse_args([]), Prefs { vault: .Some("/gone"), note: .Some("a.md") })
+        assert !gone.has_vault() && gone.status.is_empty()
+        assert gone.dark && gone.mode == .Split && gone.font_size == DEFAULT_FONT_SIZE && gone.sidebar
+        let no_note = launch(parse_args([]), Prefs { vault: .Some("/v"), note: .Some("gone.md") })
+        assert no_note.note.rel == "welcome.md" && no_note.status.is_empty()
+        // A file in the place of the folder is not a vault.
+        assert !launch(parse_args([]), Prefs { vault: .Some("/v/other.md") }).has_vault()
+    }
+}
+
+test "changes reach the disk one time after a pause, and also on quit" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        send(mut r, .ToggleTheme)
+        send(mut r, .FontZoom(1))
+        send(mut r, .ToggleSidebar)
+        assert !std.sys.Fs.exists("/prefs.txt")?
+        r.advance_ms(PREFS_DELAY_MS.to_u64())
+        let p = disk_prefs()?
+        assert p.dark == .Some(false) && p.font_size == .Some(16) && p.sidebar == .Some(false)
+        assert p.vault == .Some("/v") && p.note == .Some("welcome.md")
+
+        // Each move of the divider starts the timer again.
+        std.sys.Fs.remove("/prefs.txt")?
+        send(mut r, .SplitStart { grab: 0.0 })
+        send(mut r, .SplitMove { ptr_x: 500.0, panes_x: 0.0, panes_w: 1200.0 })
+        r.advance_ms(300)
+        send(mut r, .SplitMove { ptr_x: 700.0, panes_x: 0.0, panes_w: 1200.0 })
+        r.advance_ms(300)
+        assert !std.sys.Fs.exists("/prefs.txt")?
+        r.advance_ms(300)
+        assert disk_prefs()?.split_ratio == .Some(r.s.split_ratio)
+
+        send(mut r, .Open("other.md"))
+        send(mut r, .RequestClose)
+        assert r.quit && disk_prefs()?.note == .Some("other.md")
+    }
+}
+
+test "a flag is not saved, and a second window keeps its own change" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        write("/prefs.txt", "theme=dark\nfont_size=20\n")?
+        r.s = launch(parse_args(["/v", "--theme", "light"]), Prefs.parse("theme=dark\nfont_size=20\n"))
+        // Another window changes the size after this launch.
+        write("/prefs.txt", "theme=dark\nfont_size=22\n")?
+        send(mut r, .UiScale(10))
+        r.advance_ms(PREFS_DELAY_MS.to_u64())
+        let p = disk_prefs()?
+        assert p.dark == .Some(true) && p.font_size == .Some(22) && p.ui_scale_pct == .Some(110)
+        assert p.vault == .Some("/v")
+    }
+}

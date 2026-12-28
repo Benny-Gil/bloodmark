@@ -376,16 +376,26 @@ pub fn Editor.reveal(mut e: Editor, grid: Grid) {
 }
 
 pub fn Editor.ensure_visible(mut e: Editor, grid: Grid) {
-    if e.cols != grid.cols { e.relayout(grid.cols) }
+    e.fit(grid)
     e.reveal(grid)
     e.clamp_scroll(grid)
 }
 
-pub fn Editor.clamp_scroll(mut e: Editor, grid: Grid) {
-    // The last row can move up to one third of the pane from the top.
+/// The last row can move up to one third of the pane from the top.
+pub fn Editor.most_scroll(e: Editor, grid: Grid) -> f32 {
     let most = e.rows.len().to_f32() * grid.line_h + 2.0 * grid.text_top - grid.height * 0.66
+    if most > 0.0 { most } else { 0.0 }
+}
+
+pub fn Editor.clamp_scroll(mut e: Editor, grid: Grid) {
+    let most = e.most_scroll(grid)
     if e.scroll > most { e.scroll = most }
     if e.scroll < 0.0 { e.scroll = 0.0 }
+}
+
+/// Lays the rows out again when the pane has a new width.
+pub fn Editor.fit(mut e: Editor, grid: Grid) {
+    if e.cols != grid.cols { e.relayout(grid.cols) }
 }
 
 priv fn Editor.relayout(mut e: Editor, cols: u64) {
