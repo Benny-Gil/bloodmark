@@ -5,14 +5,14 @@ namespace bm.app
 priv const MATH_CAP: f32 = 0.66
 priv const CODE_LINE: f32 = 19.0
 
-pub fn math_size(s: Shell, tex: str, display: bool) -> ui.Size {
+pub fn math_size(s: Shell, tex: str, display: bool, scale: f32 = 1.0) -> ui.Size {
     if s.ready.math.get_view(math_key(tex, display)) is .Some(r) {
         match r {
-            .Ready { layout, .. } => ui.Size { w: layout.width + 2.0, h: layout.height + layout.depth }
-            .Failed { .. } => ui.Size { w: tex.len().to_f32() * 8.0 + 10.0, h: 20.0 }
+            .Ready { layout, .. } => ui.Size { w: (layout.width + 2.0) * scale, h: (layout.height + layout.depth) * scale }
+            .Failed { .. } => ui.Size { w: (tex.len().to_f32() * 8.0 + 10.0) * scale, h: 20.0 * scale }
         }
     } else {
-        ui.Size { w: 20.0, h: 20.0 }
+        ui.Size { w: 20.0 * scale, h: 20.0 * scale }
     }
 }
 
@@ -22,15 +22,16 @@ pub fn draw_math(s: Shell, mut v: ui.View<Msg>, p: Place, key: str, tex: str, di
     let .Some(r) = s.ready.math.get_view(math_key(tex, display)) else { return }
     match r {
         .Failed { .. } => {
-            let style = v.style(ui.Style { color: .Some(k.danger), font: ui.Font.sized(MONO_PT, ui.FACE_MONO) })
+            let style = v.style(ui.Style { color: .Some(k.danger), font: ui.Font.sized(MONO_PT * p.text_scale, ui.FACE_MONO) })
             v.text_box(key, tex, .Fixed(w), .Fixed(h), style)
         }
         .Ready { layout, ink } => {
-            let fit = if layout.width > w && w > 0.0 { w / layout.width } else { 1.0 }
+            let want = p.text_scale
+            let fit = if layout.width * want > w && w > 0.0 { w / layout.width } else { want }
             let left = (w - layout.width * fit) / 2.0
             let tall = (layout.height + layout.depth) * fit
             // A short inline formula shares the baseline of the text around it.
-            let base = if !display && tall < 22.0 { h / 2.0 + 5.2 } else { (h - tall) / 2.0 + layout.height * fit }
+            let base = if !display && tall < 22.0 * p.text_scale { h / 2.0 + 5.2 * p.text_scale } else { (h - tall) / 2.0 + layout.height * fit }
             v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
                 v.describe(0, tex)
                 for i in 0..layout.items.len() {
@@ -81,11 +82,13 @@ pub fn draw_mermaid(s: Shell, mut v: ui.View<Msg>, p: Place, src: str, width: f3
         }
         .Ready(scene) => {
             let k: view Look = p.look
-            let room = width - 24.0
-            let scale = if scene.width * scene.fit_scale > room { room / scene.width } else { scene.fit_scale }
+            let us = p.ui_scale
+            let room = width - 24.0 * us
+            let want = scene.fit_scale * us
+            let scale = if scene.width * want > room && scene.width > 0.0 { room / scene.width } else { want }
             let size = ui.Size { w: scene.width * scale, h: scene.height * scale }
-            let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.text, 0.03)), radius: 8.0, border: .Some(k.border), border_w: 1.0 })
-            v.col("diagram", ui.Box { w: .Fixed(width), align: .Center, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+            let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.text, 0.03)), radius: 8.0 * us, border: .Some(k.border), border_w: 1.0 })
+            v.col("diagram", ui.Box { w: .Fixed(width), align: .Center, pad: ui.Insets.all(12.0 * us), style: card }) { mut v =>
                 draw_scene(mut v, scene, scale, size)
             }
         }
@@ -156,35 +159,41 @@ priv fn draw_stroke(mut c: ui.canvas.Ctx, st: mermaid.Stroke, scale: f32) {
 /// The card for a block that the app cannot draw.
 pub fn draw_failure(mut v: ui.View<Msg>, p: Place, title: str, detail: str, src: str, width: f32) {
     let k: view Look = p.look
-    let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.danger, 0.10)), radius: 8.0, border: .Some(wash(p.bg, k.danger, 0.45)), border_w: 1.0 })
-    v.col("failure", ui.Box { w: .Fixed(width), gap: 6.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
-        v.text("title", title, v.style(ui.Style { color: .Some(k.danger), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
-        v.text("detail", detail, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
-        v.text("source", src.trim_end(), v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(12.0, ui.FACE_MONO) }))
+    let us = p.ui_scale
+    let ts = p.text_scale
+    let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.danger, 0.10)), radius: 8.0 * us, border: .Some(wash(p.bg, k.danger, 0.45)), border_w: 1.0 })
+    v.col("failure", ui.Box { w: .Fixed(width), gap: 6.0 * us, pad: ui.Insets.all(12.0 * us), style: card }) { mut v =>
+        v.text("title", title, v.style(ui.Style { color: .Some(k.danger), font: ui.Font.sized(13.0 * ts, ui.FACE_SEMIBOLD) }))
+        v.text("detail", detail, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(13.0 * ts, ui.FACE_REGULAR) }))
+        v.text("source", src.trim_end(), v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(12.0 * ts, ui.FACE_MONO) }))
     }
 }
 
 pub fn draw_code(s: Shell, mut v: ui.View<Msg>, p: Place, lang: str, code: str, width: f32) {
     let k: view Look = p.look
-    let font = ui.Font.sized(MONO_PT, ui.FACE_MONO)
+    let us = p.ui_scale
+    let ts = p.text_scale
+    let mono_pt = MONO_PT * ts
+    let line_h = CODE_LINE * ts
+    let font = ui.Font.sized(mono_pt, ui.FACE_MONO)
     let cell = v.measure_text("0", font)
-    let fit = ((width - 28.0) / (if cell > 1.0 { cell } else { 8.0 })).to_u64()
+    let fit = ((width - 28.0 * us) / (if cell > 1.0 { cell } else { 8.0 })).to_u64()
     let cols: u64 = if fit < 8 { 8 } else { fit }
-    let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.text, 0.05)), radius: 8.0, border: .Some(k.border), border_w: 1.0 })
-    v.col("code", ui.Box { w: .Fixed(width), gap: 4.0, pad: ui.Insets.xy(14.0, 10.0), style: card }) { mut v =>
+    let card = v.style(ui.Style { bg: .Some(wash(p.bg, k.text, 0.05)), radius: 8.0 * us, border: .Some(k.border), border_w: 1.0 })
+    v.col("code", ui.Box { w: .Fixed(width), gap: 4.0 * us, pad: ui.Insets.xy(14.0 * us, 10.0 * us), style: card }) { mut v =>
         if !lang.is_empty() {
-            v.text("lang", lang, v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) }))
+            v.text("lang", lang, v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(11.0 * us, ui.FACE_MEDIUM) }))
         }
         let .Some(lines) = s.ready.code.get_view(code_key(lang, code)) else { return }
         let count: u64 = 0
         for i in 0..lines.len() { count += wrap_cells(lines[i].text, cols) }
-        v.stack("text", ui.Box { w: .Fill, h: .Fixed(count.to_f32() * CODE_LINE) }) { mut v =>
+        v.stack("text", ui.Box { w: .Fill, h: .Fixed(count.to_f32() * line_h) }) { mut v =>
             v.describe(0, code)
             let row: u64 = 0
             for i in 0..lines.len() {
                 let line: view bm.diagram.HighlightedLine = lines[i]
                 for span in line.spans {
-                    paint_cells(mut v, line.text, span.start, span.end, cols, 0.0, row.to_f32() * CODE_LINE, CODE_LINE, cell, from_rgba(span.color))
+                    paint_cells(mut v, line.text, span.start, span.end, cols, 0.0, row.to_f32() * line_h, line_h, cell, mono_pt, from_rgba(span.color))
                 }
                 row += wrap_cells(line.text, cols)
             }
@@ -201,8 +210,8 @@ priv fn wrap_cells(text: str, cols: u64) -> u64 {
 /// Paints one byte range of a line on the cell grid. ASCII runs stay together. Each other
 /// cluster gets its own cell, so a fallback font cannot move the text after it.
 /// Call it before the open group gets a child.
-pub fn paint_cells(mut v: ui.View<Msg>, text: str, from: u64, to: u64, cols: u64, x: f32, y: f32, line_h: f32, cell: f32, color: ui.Color) {
-    let font = ui.Font.sized(MONO_PT, ui.FACE_MONO)
+pub fn paint_cells(mut v: ui.View<Msg>, text: str, from: u64, to: u64, cols: u64, x: f32, y: f32, line_h: f32, cell: f32, font_pt: f32, color: ui.Color) {
+    let font = ui.Font.sized(font_pt, ui.FACE_MONO)
     let col = cells_between(text, 0, from)
     let at = from
     while at < to {

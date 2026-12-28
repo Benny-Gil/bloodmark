@@ -8,6 +8,8 @@ priv struct Options {
     path: Option<str> = .None
     mode: Mode = .Split
     dark: bool = true
+    font_size: u64 = DEFAULT_FONT_SIZE
+    ui_scale_pct: u64 = DEFAULT_UI_SCALE_PCT
 }
 
 pub fn main() -> u8 {
@@ -15,10 +17,10 @@ pub fn main() -> u8 {
         let opts = parse_args(std.os.args())
         let s = start(opts.path)
         s.mode = opts.mode
-        if !opts.dark {
-            s.dark = false
-            s.prepare()
-        }
+        s.font_size = opts.font_size
+        s.ui_scale_pct = opts.ui_scale_pct
+        if !opts.dark { s.dark = false }
+        if !opts.dark || opts.ui_scale_pct != DEFAULT_UI_SCALE_PCT { s.prepare() }
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         r.font(FACE_ITALIC, "HelveticaNeue-Italic")
@@ -50,9 +52,19 @@ pub fn main() -> u8 {
 }
 
 priv fn declare_window(s: Shell, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let name = if s.note.rel.is_empty() { "Bloodmark" } else { "${s.note.rel} — Bloodmark" }
+    let name = if !s.note.rel.is_empty() {
+        "${s.note.rel} — Bloodmark"
+    } else if s.has_vault() {
+        "${folder_label(s.vault.root)} — Bloodmark"
+    } else {
+        "Bloodmark"
+    }
     sh.window_with(ui.app.MAIN, name, ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size.new(1280.0, 820.0), min: .Some(ui.app.Size.new(820.0, 480.0)) }
+        kind: .Standard {
+            initial_size: ui.app.Size.new(1280.0, 820.0)
+            min: .Some(ui.app.Size.new(820.0, 480.0))
+            toolbar: .Unified {}
+        }
         theme: Look.of(s.dark).theme
         capacity: 4096
     })
@@ -78,6 +90,14 @@ priv fn parse_args(args: Vec<str>) -> Options {
                 out.dark = next != "light"
                 i += 1
             }
+            "--font-size" => {
+                if (try std.num.parse_u64(next)).ok() is .Some(n) { out.font_size = clamp_font_size(n) }
+                i += 1
+            }
+            "--ui-scale" => {
+                if (try std.num.parse_u64(next)).ok() is .Some(n) { out.ui_scale_pct = clamp_ui_scale(n) }
+                i += 1
+            }
             _ => if !args[i].starts_with("-") && out.path is .None { out.path = .Some(args[i].clone()) }
         }
         i += 1
@@ -88,10 +108,9 @@ priv fn parse_args(args: Vec<str>) -> Options {
 /// Opens the vault or the note at `path`. Without a path it opens `samples`, or the
 /// welcome text when there is no such folder.
 pub fn start(path: Option<str>) -> Shell needs { std.sys.Fs } {
-    let wanted = path ?? "samples"
-    let note = bm.vault.is_note_path(wanted)
-    let root = if note { std.path.parent(wanted) ?? "." } else { wanted.clone() }
-    let scanned = try bm.vault.scan_vault(if root.is_empty() { "." } else { root })
+    let wanted = trim_trailing_slash(path ?? "samples")
+    let (root, single_rel) = open_target(wanted)
+    let scanned = try bm.vault.scan_vault(root)
     match move scanned {
         .Err(_) => {
             let s = Shell.new(bm.vault.Vault { root: "", entries: [], index: Map.new() }, Note.new("", WELCOME))
@@ -99,12 +118,35 @@ pub fn start(path: Option<str>) -> Shell needs { std.sys.Fs } {
             s
         }
         .Ok(vault) => {
-            let first = if note { Option.Some(file_name(wanted)) } else { first_note(vault) }
+            let first = if single_rel is .Some(r) { Option.Some(r) } else { first_note(vault) }
             let s = Shell.new(move vault, Note.new("", ""))
-            if first is .Some(rel) { let _ = s.open(rel) } else { s.status = "This folder has no notes. Use + New to create one." }
+            if first is .Some(rel) {
+                let _ = s.open(rel)
+            } else {
+                s.status = "This folder has no notes yet. Use + Note or + Folder to create one."
+            }
+            s.prime_poll_dirs()
             s
         }
     }
+}
+
+pub fn trim_trailing_slash(raw: str) -> str {
+    let out = raw.trim()
+    while out.len() > 1 && out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+pub fn open_target(wanted: str) -> (str, Option<str>) needs { std.sys.Fs } {
+    let is_file = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(wanted)) {
+        .Ok(st) => st.kind is .File
+        .Err(_) => bm.vault.is_note_path(wanted)
+    }
+    let single = is_file && bm.vault.is_note_path(wanted)
+    let root = if single { std.path.parent(wanted) ?? "." } else { wanted.clone() }
+    let clean_root = if root.is_empty() { "." } else { root }
+    let first: Option<str> = if single { .Some(file_name(wanted)) } else { .None }
+    (clean_root, first)
 }
 
 priv fn file_name(path: str) -> str {
@@ -112,7 +154,7 @@ priv fn file_name(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-priv fn first_note(vault: bm.vault.Vault) -> Option<str> {
+pub fn first_note(vault: bm.vault.Vault) -> Option<str> {
     if bm.vault.resolve_wikilink(vault, "", "welcome") is .Some(rel) { return .Some(rel) }
     for e in vault.entries {
         if e.is_note() { return .Some(e.rel.clone()) }

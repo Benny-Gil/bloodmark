@@ -96,6 +96,23 @@ pub fn create_note(root: str, rel_path: str, initial_content: str) -> str needs 
     rel
 }
 
+/// Creates a folder and any missing parent folders inside `root`, returning its path
+/// relative to `root`. An existing folder or file gives an `IoError` of kind `Exists`.
+pub fn create_folder(root: str, rel_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadNotePath } {
+    if bad_path_reason(rel_path) is .Some(reason) { fail BadNotePath { path: rel_path.clone(), reason } }
+    let path = std.path.join(root, rel_path)
+    let real_root = std.sys.Fs.resolve(root)?
+    let real_target = std.sys.Fs.resolve(path)?
+    if real_target == real_root || !std.path.is_under_in(std.path.host_flavor(), real_target, real_root) {
+        fail BadNotePath { path: rel_path.clone(), reason: "a link in the path leaves the vault" }
+    }
+    if std.sys.Fs.exists(path)? || std.sys.Fs.exists(real_target)? {
+        fail std.sys.IoError { path: path.clone(), kind: .Exists }
+    }
+    std.sys.Fs.make_dir_all(real_target)?
+    rel_path.clone()
+}
+
 priv fn write_new(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .CreateNew)?
     let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, content)

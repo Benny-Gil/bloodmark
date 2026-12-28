@@ -5,26 +5,34 @@ pub fn editor_id() -> ui.Id { ui.key("root").child("body").child("lower").child(
 
 pub fn draw_editor(s: Shell, mut v: ui.View<Msg>, k: Look, width: f32, height: f32) {
     let e: view Editor = s.note.editor
-    let cell = v.measure_text("0000000000", ui.Font.sized(MONO_PT, ui.FACE_MONO)) / 10.0
-    let grid = Grid.of(width, height, cell)
+    let mono_pt = s.editor_mono_pt()
+    let line_h = s.editor_line_h()
+    let gutter_w = s.editor_gutter_w()
+    let text_top = s.editor_text_top()
+    let text_right = 16.0 * s.ui_scale()
+    let cell = v.measure_text("0000000000", ui.Font.sized(mono_pt, ui.FACE_MONO)) / 10.0
+    let grid = Grid.scaled(width, height, cell, line_h, gutter_w, text_top, text_right)
     let page = v.style(ui.Style { bg: .Some(k.bg), clip_children: true })
     v.stack("editor", ui.Box { w: .Fixed(width), h: .Fixed(height), style: page }) { mut v =>
         if e.cols == grid.cols {
-            paint_editor(mut v, e, e.rows, k, grid, width)
+            paint_editor(mut v, e, e.rows, k, grid, width, mono_pt, s.text_scale())
         } else {
             // The pane got a new width. The next input stores these rows.
-            paint_editor(mut v, e, layout_rows(e.text(), grid.cols), k, grid, width)
+            paint_editor(mut v, e, layout_rows(e.text(), grid.cols), k, grid, width, mono_pt, s.text_scale())
         }
     }
     v.describe(0, e.text())
-    v.on_input { move ev => editor_reply(move ev, grid) }
+    let dragging = e.dragging
+    v.on_input { move ev => editor_reply(move ev, grid, dragging) }
 }
 
-priv fn editor_reply(move ev: ui.InputEvent, grid: Grid) -> ui.Reply<Msg> {
+priv fn editor_reply(move ev: ui.InputEvent, grid: Grid, dragging: bool) -> ui.Reply<Msg> {
     let event: EditorEvent = match ev.kind {
         .Down { button, clicks } => if button is .Left { .Press { x: ev.x, y: ev.y, clicks, extend: ev.mods.shift } } else { return .Pass }
-        .Move => .Drag { x: ev.x, y: ev.y }
-        .Wheel { dy, precise, .. } => .Scroll(if precise { dy } else { dy * LINE_H })
+        .Move => if dragging { .Drag { x: ev.x, y: ev.y } } else { return .Pass }
+        .Up { button } => if button is .Left && dragging { .Release } else { return .Pass }
+        .Cancel | .Leave => if dragging { .Release } else { return .Pass }
+        .Wheel { dy, precise, .. } => .Scroll(if precise { dy } else { dy * grid.line_h })
         .Key { key, .. } => if editor_wants(key, ev.mods) { .Key { key, mods: ev.mods } } else { return .Pass }
         .Text { text } => .Text(text.clone())
         .Composing { text, .. } => .Compose(text.clone())
@@ -36,23 +44,23 @@ priv fn editor_reply(move ev: ui.InputEvent, grid: Grid) -> ui.Reply<Msg> {
 }
 
 /// Paints the visible rows only, so the cost does not grow with the note.
-priv fn paint_editor(mut v: ui.View<Msg>, e: Editor, rows: Vec<VisualRow>, k: Look, grid: Grid, width: f32) {
+priv fn paint_editor(mut v: ui.View<Msg>, e: Editor, rows: Vec<VisualRow>, k: Look, grid: Grid, width: f32, mono_pt: f32, text_scale: f32) {
     let text = e.text()
     let (lo, hi) = e.range()
-    let first = (e.scroll / LINE_H).to_u64()
+    let first = (e.scroll / grid.line_h).to_u64()
     let first = if first >= rows.len() { rows.len() - 1 } else { first }
-    let seen = (grid.height / LINE_H).to_u64() + 2
+    let seen = (grid.height / grid.line_h).to_u64() + 2
     let last = if first + seen < rows.len() { first + seen } else { rows.len() }
-    let font = ui.Font.aligned(11.0, ui.FACE_MONO, .Right)
+    let font = ui.Font.aligned(11.0 * text_scale, ui.FACE_MONO, .Right)
     let caret_row = first
     while caret_row + 1 < last && rows[caret_row + 1].start <= e.sel.caret { caret_row += 1 }
     let caret_seen = rows[first].start <= e.sel.caret && (last == rows.len() || e.sel.caret < rows[last].start)
     if caret_seen && lo == hi {
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: row_y(e, caret_row), w: width, h: LINE_H }, fill: wash(k.bg, k.text, 0.04) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: row_y(e, caret_row, grid), w: width, h: grid.line_h }, fill: wash(k.bg, k.text, 0.04) })
     }
     for i in first..last {
         let row = rows[i]
-        let y = row_y(e, i)
+        let y = row_y(e, i, grid)
         if lo < hi && lo <= row.end && hi > row.start {
             let from = if lo > row.start { lo } else { row.start }
             let to = if hi < row.end { hi } else { row.end }
@@ -60,30 +68,30 @@ priv fn paint_editor(mut v: ui.View<Msg>, e: Editor, rows: Vec<VisualRow>, k: Lo
             // The selection of a line break shows as half a cell.
             let tail: f32 = if row.last && hi > row.end { 0.5 } else { 0.0 }
             let w = (cells_between(text, from, to).to_f32() + tail) * grid.advance
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: GUTTER_W + x.to_f32() * grid.advance, y, w, h: LINE_H }, fill: k.select })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: grid.gutter_w + x.to_f32() * grid.advance, y, w, h: grid.line_h }, fill: k.select })
         }
         if row.first {
-            let _ = v.paint_text("${row.line + 1}", ui.PaintText { at: ui.Rect { x: 0.0, y, w: GUTTER_W - 16.0, h: LINE_H }, color: if i == caret_row && caret_seen { k.muted } else { k.faint }, font })
+            let _ = v.paint_text("${row.line + 1}", ui.PaintText { at: ui.Rect { x: 0.0, y, w: grid.gutter_w - 16.0 * text_scale, h: grid.line_h }, color: if i == caret_row && caret_seen { k.muted } else { k.faint }, font })
         }
         let line: view str = text[row.start..row.end]
-        paint_cells(mut v, line, 0, line.len(), 1_000_000, GUTTER_W, y, LINE_H, grid.advance, line_color(text, row, k))
+        paint_cells(mut v, line, 0, line.len(), 1_000_000, grid.gutter_w, y, grid.line_h, grid.advance, mono_pt, line_color(text, row, k))
     }
     if !caret_seen { return }
     let row = rows[caret_row]
     let col = cells_between(text, row.start, if e.sel.caret < row.end { e.sel.caret } else { row.end })
-    let x = GUTTER_W + col.to_f32() * grid.advance
-    let y = row_y(e, caret_row)
+    let x = grid.gutter_w + col.to_f32() * grid.advance
+    let y = row_y(e, caret_row, grid)
     let marked: f32 = 0.0
     if !e.compose.is_empty() {
         marked = cells_between(e.compose, 0, e.compose.len()).to_f32() * grid.advance
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w: marked, h: LINE_H }, fill: k.raised })
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: y + LINE_H - 2.0, w: marked, h: 1.5 }, fill: k.accent })
-        paint_cells(mut v, e.compose, 0, e.compose.len(), 1_000_000, x, y, LINE_H, grid.advance, k.text)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w: marked, h: grid.line_h }, fill: k.raised })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: y + grid.line_h - 2.0, w: marked, h: 1.5 }, fill: k.accent })
+        paint_cells(mut v, e.compose, 0, e.compose.len(), 1_000_000, x, y, grid.line_h, grid.advance, mono_pt, k.text)
     }
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + marked - 1.0, y: y + 1.0, w: 2.0, h: LINE_H - 2.0 }, fill: if e.focused { k.accent } else { k.faint } })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + marked - 1.0, y: y + 1.0, w: 2.0, h: grid.line_h - 2.0 }, fill: if e.focused { k.accent } else { k.faint } })
 }
 
-priv fn row_y(e: Editor, ix: u64) -> f32 { TEXT_TOP + ix.to_f32() * LINE_H - e.scroll }
+priv fn row_y(e: Editor, ix: u64, grid: Grid) -> f32 { grid.text_top + ix.to_f32() * grid.line_h - e.scroll }
 
 /// A light color hint for the start of a source line. The row can continue a wrapped line.
 priv fn line_color(text: str, row: VisualRow, k: Look) -> ui.Color {

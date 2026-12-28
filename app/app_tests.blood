@@ -10,6 +10,13 @@ priv layer Desk.InFile: Desk needs { std.sys.Fs } {
     fn read_clipboard() -> Option<str> { let text: Option<str> = try std.sys.Fs.read_text("/clip"); text }
     fn write_clipboard(text: str) -> bool { (try std.sys.write_text("/clip", text)).is_ok() }
     fn open_url(url: str) -> bool { is_web_url(url) && (try std.sys.write_text("/url", url)).is_ok() }
+    fn pick_folder() -> Option<str> { let text: Option<str> = try std.sys.Fs.read_text("/picked_dir"); text }
+    fn home_dir() -> Option<str> { .Some("/home/user") }
+}
+
+priv struct PendingTimer {
+    due_ms: u64
+    msg: Msg
 }
 
 priv struct Rig {
@@ -17,6 +24,8 @@ priv struct Rig {
     /// The messages of one input. `ui` cannot call an `on` function that needs a service, so
     /// the rig collects the messages first and then applies them.
     out: Vec<Msg> = []
+    timers: Vec<PendingTimer> = []
+    now_ms: u64 = 0
     w: ui.Scene<Msg>
     sh: ui.FakeShell
     quit: bool = false
@@ -61,9 +70,24 @@ priv fn Rig.apply(mut r: Rig, move msg: Msg) needs { std.sys.Fs } {
     r.frame()
     while cmds.pop() is .Some(effect) {
         if effect is .Send { msg: next } { r.apply(next.clone()) }
+        if effect is .After { delay_ns, msg: next } {
+            r.timers.push(PendingTimer { due_ms: r.now_ms + delay_ns / 1_000_000, msg: next.clone() })
+        }
         if effect is .Focus { key } { r.input(.Focus { id: key }) }
         if effect is .Quit { r.quit = true }
     }
+}
+
+priv fn Rig.advance_ms(mut r: Rig, dt_ms: u64) needs { std.sys.Fs } {
+    r.now_ms += dt_ms
+    let due: Vec<Msg> = []
+    let kept: Vec<PendingTimer> = []
+    let items = std.mem.take(mut r.timers)
+    for t in move items {
+        if t.due_ms <= r.now_ms { due.push(move t.msg) } else { kept.push(move t) }
+    }
+    r.timers = move kept
+    for msg in move due { r.apply(move msg) }
 }
 
 priv fn Rig.key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { std.sys.Fs } { r.input(.Key { key, mods }) }
@@ -214,7 +238,7 @@ test "the quick switcher filters, selects, opens and closes" {
     }
 }
 
-test "the sidebar opens notes and unsaved text survives the change" {
+test "the sidebar opens notes, flushes clean edits, and parks conflicted notes" {
     provide { std.sys.MemFs } {
         let r = open_rig("text")?
         r.focus_editor()
@@ -223,11 +247,25 @@ test "the sidebar opens notes and unsaved text survives the change" {
         // The entries are deep, deep/inner.md, other.md, welcome.md.
         assert r.click(tree.index(2))
         assert r.s.note.rel == "other.md" && !r.s.note.dirty
-        assert r.s.unsaved() == 1 && r.s.is_unsaved("welcome.md")
-        assert std.sys.Fs.read_text("/v/welcome.md")? == "text"
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "text!"
+        assert r.s.unsaved() == 0
         assert r.click(tree.index(3))
-        assert r.text() == "text!" && r.s.note.dirty
-        assert r.click(tree.index(0))
+        assert r.text() == "text!" && !r.s.note.dirty
+
+        // A conflicted note stays parked in memory without overwriting the disk.
+        r.focus_editor()
+        r.type_text("?")
+        write("/v/welcome.md", "external")?
+        send(mut r, .Poll)
+        assert r.s.note.disk is .Changed(_)
+        assert r.click(tree.index(2))
+        assert r.s.note.rel == "other.md"
+        assert r.s.unsaved() == 1 && r.s.is_unsaved("welcome.md")
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "external"
+        assert r.click(tree.index(3))
+        assert r.text() == "text!?" && r.s.note.disk is .Changed(_)
+
+        assert r.click(tree.index(0).child("open"))
         assert !r.shows(tree.index(1))
     }
 }
@@ -235,7 +273,7 @@ test "the sidebar opens notes and unsaved text survives the change" {
 test "+ New creates a note and refuses a path outside the vault" {
     provide { std.sys.MemFs } {
         let r = open_rig("text")?
-        assert r.click(lower().child("sidebar").child("new").child("start"))
+        assert r.click(lower().child("sidebar").child("new").child("actions").child("start"))
         assert r.shows(new_field_id())
         r.type_text("ideas/First")
         r.key(.Enter)
@@ -335,18 +373,26 @@ test "a removed file keeps its text in the editor" {
     }
 }
 
-test "the window asks before it closes with unsaved notes" {
+test "the window flushes clean edits on close and asks when conflicted" {
     provide { std.sys.MemFs } {
         let r = open_rig("text")?
         r.focus_editor()
         r.type_text("!")
         send(mut r, .RequestClose)
-        let card = ui.key("root").child("closing").child("card")
-        assert r.s.closing && r.shows(card) && !r.quit
-        assert r.click(card.child("actions").child("cancel")) && !r.s.closing
-        send(mut r, .RequestClose)
-        assert r.click(card.child("actions").child("save"))
         assert std.sys.Fs.read_text("/v/welcome.md")? == "text!" && r.quit
+
+        let r2 = open_rig("text")?
+        r2.focus_editor()
+        r2.type_text("!")
+        write("/v/welcome.md", "external")?
+        send(mut r2, .Poll)
+        send(mut r2, .RequestClose)
+        let card = ui.key("root").child("closing").child("card")
+        assert r2.s.closing && r2.shows(card) && !r2.quit
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "external"
+        assert r2.click(card.child("actions").child("cancel")) && !r2.s.closing
+        send(mut r2, .RequestClose)
+        assert r2.click(card.child("actions").child("discard")) && r2.quit
     }
 }
 
@@ -608,4 +654,259 @@ test "text counts and link checks" {
     assert !is_web_url("https://example.com/\nnext")
     assert !is_web_url("https://example.com/a b")
     assert !is_web_url("mailto:a@b.c\n")
+}
+
+test "top-left toolbar keeps macOS traffic-light clearance across UI scales" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("hello")?
+        for pct in [80u64, 100, 150] {
+            r.s.ui_scale_pct = pct
+            r.frame()
+            assert r.w.rect_of(bar().child("sidebar")) is .Some(btn) && btn.x >= TRAFFIC_LIGHT_INSET
+            assert r.w.rect_of(bar()) is .Some(tb) && tb.h >= 47.0
+        }
+    }
+}
+
+test "hovering, releasing outside, cancelling, and scrolling never select text" {
+    provide { std.sys.MemFs } {
+        let text = "alpha beta gamma\nsecond line here\n"
+        for i in 0..40 { text.push("row $i text\n") }
+        let r = open_rig(text)?
+        let .Some(e) = r.w.rect_of(editor_id()) else { assert false; return }
+        // `OutlineText` gives 0.6 * MONO_PT = 7.8 pt per character at default scale.
+        let cell: f32 = 7.8
+        let x0 = e.x + GUTTER_W + 2.0 * cell + 1.0
+        let x1 = e.x + GUTTER_W + 10.0 * cell + 1.0
+        let y0 = e.y + TEXT_TOP + 5.0
+        let y1 = e.y + TEXT_TOP + LINE_H + 5.0
+
+        // Hover without pressing must never move caret or select text.
+        r.input(.Move { x: x0, y: y0 })
+        r.input(.Move { x: x1, y: y1 })
+        assert r.s.note.editor.sel.anchor == 0 && r.s.note.editor.sel.caret == 0 && r.s.note.editor.selected().is_empty()
+
+        // Click without drag, then move across editor.
+        r.click_at(x0, y0)
+        assert r.s.note.editor.sel.caret == 2 && !r.s.note.editor.dragging
+        r.input(.Move { x: x1, y: y1 })
+        assert r.s.note.editor.sel.anchor == 2 && r.s.note.editor.sel.caret == 2 && r.s.note.editor.selected().is_empty()
+
+        // Drag and release inside editor (advance past double-click window first), then move again.
+        r.input(.Tick { now_ns: 600_000_000 })
+        r.input(.Down { x: x0, y: y0 })
+        r.input(.Move { x: x1, y: y0 })
+        r.input(.Up { x: x1, y: y0 })
+        let picked = r.s.note.editor.selected()
+        assert picked == "pha beta" && !r.s.note.editor.dragging
+        r.input(.Move { x: x1, y: y1 })
+        assert r.s.note.editor.selected() == picked
+
+        // Drag and release outside the editor rect clears drag state.
+        r.input(.Tick { now_ns: 1_200_000_000 })
+        r.input(.Down { x: x0, y: y0 })
+        r.input(.Move { x: x1, y: y0 })
+        r.input(.Up { x: e.x + e.w + 80.0, y: y0 })
+        assert !r.s.note.editor.dragging
+        let after_out = r.s.note.editor.selected()
+        r.input(.Move { x: x1, y: y1 })
+        assert r.s.note.editor.selected() == after_out
+
+        // Cancel clears drag state too.
+        r.input(.Tick { now_ns: 1_800_000_000 })
+        r.input(.Down { x: x0, y: y0 })
+        r.input(.Move { x: x1, y: y0 })
+        r.input(.Cancel)
+        assert !r.s.note.editor.dragging
+        let after_cancel = r.s.note.editor.selected()
+        r.input(.Move { x: x1, y: y1 })
+        assert r.s.note.editor.selected() == after_cancel
+
+        // Move followed by trackpad Wheel scroll does not create selection.
+        r.input(.Tick { now_ns: 2_400_000_000 })
+        r.click_at(x0, y0)
+        r.input(.Move { x: x1, y: y0 })
+        r.input(.Wheel { x: x1, y: y0, dy: 120.0, precise: true })
+        assert r.s.note.editor.scroll > 0.0 && r.s.note.editor.selected().is_empty()
+    }
+}
+
+test "font size and UI scale shortcuts, status controls, clamping, and scaled hit testing" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("# Title\n\nalpha beta\n\n```mermaid\nflowchart LR\n A --> B\n```\n")?
+        let status = lower().child("main").child("status")
+        let side_100 = r.w.rect_of(lower().child("sidebar"))
+        let h1_100 = r.w.rect_of(block(r.s, 0).child("heading"))
+        let diag_100 = r.w.rect_of(block(r.s, 2).child("diagram").child("scene"))
+
+        // Font shortcuts and clamping.
+        r.key(.Char { ch: '=' }, ui.Mods { cmd: true })
+        assert r.s.font_size == 16
+        r.key(.Char { ch: '=' }, ui.Mods { cmd: true, shift: true })
+        assert r.s.font_size == 17
+        r.key(.Char { ch: '-' }, ui.Mods { cmd: true })
+        assert r.s.font_size == 16
+        r.key(.Char { ch: '0' }, ui.Mods { cmd: true })
+        assert r.s.font_size == DEFAULT_FONT_SIZE
+        for _ in 0..25 { r.click(status.child("font_ctrl").child("plus")) }
+        assert r.s.font_size == MAX_FONT_SIZE
+        for _ in 0..30 { r.click(status.child("font_ctrl").child("minus")) }
+        assert r.s.font_size == MIN_FONT_SIZE
+        assert r.click(status.child("font_ctrl").child("value")) && r.s.font_size == DEFAULT_FONT_SIZE
+
+        // UI scale shortcuts and clamping.
+        r.key(.Char { ch: '=' }, ui.Mods { cmd: true, opt: true })
+        assert r.s.ui_scale_pct == 110
+        r.key(.Char { ch: '=' }, ui.Mods { cmd: true, opt: true })
+        r.key(.Char { ch: '=' }, ui.Mods { cmd: true, opt: true })
+        assert r.s.ui_scale_pct == 130
+        let side_130 = r.w.rect_of(lower().child("sidebar"))
+        let h1_130 = r.w.rect_of(block(r.s, 0).child("heading"))
+        let diag_130 = r.w.rect_of(block(r.s, 2).child("diagram").child("scene"))
+        assert side_100 is .Some(s1) && side_130 is .Some(s2) && s2.w > s1.w
+        assert h1_100 is .Some(a1) && h1_130 is .Some(a2) && a2.h > a1.h
+        assert diag_100 is .Some(d1) && diag_130 is .Some(d2) && d2.w > d1.w
+
+        for _ in 0..10 { r.click(status.child("ui_ctrl").child("plus")) }
+        assert r.s.ui_scale_pct == MAX_UI_SCALE_PCT
+        for _ in 0..12 { r.click(status.child("ui_ctrl").child("minus")) }
+        assert r.s.ui_scale_pct == MIN_UI_SCALE_PCT
+        assert r.click(status.child("ui_ctrl").child("value")) && r.s.ui_scale_pct == DEFAULT_UI_SCALE_PCT
+
+        // Scaled editor hit-testing matches the scaled line height, gutter, and advance.
+        send(mut r, .FontReset)
+        send(mut r, .UiScaleReset)
+        for _ in 0..7 { send(mut r, .FontZoom(1)) }
+        for _ in 0..3 { send(mut r, .UiScale(10)) }
+        r.frame()
+        let .Some(e) = r.w.rect_of(editor_id()) else { assert false; return }
+        let cell = 7.0 * r.s.editor_mono_pt() / MONO_PT
+        // Second line starts at byte 8 (`\n` after `# Title`).
+        r.click_at(e.x + r.s.editor_gutter_w() + 3.0 * cell + 1.0, e.y + r.s.editor_text_top() + 2.0 * r.s.editor_line_h() + 2.0)
+        assert r.s.note.editor.sel.caret == 12
+    }
+}
+
+test "debounced autosave writes after idle, marks saved, flushes on new note, and pauses on conflict" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("start")?
+        send(mut r, .Poll)
+        r.focus_editor()
+        r.type_text(" one")
+        assert r.s.note.dirty && r.s.save_badge() == .Saving
+        r.advance_ms(400)
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "start"
+        // Editing again resets the debounce deadline.
+        r.type_text(" two")
+        r.advance_ms(400)
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "start"
+        r.advance_ms(400)
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "start one two"
+        assert !r.s.note.dirty && r.s.save_badge() == .Saved
+        // mark_saved prevents false self-reload on subsequent poll.
+        send(mut r, .Poll)
+        assert r.s.note.disk is .Same && !r.shows(lower().child("main").child("banner"))
+
+        // Flush on creating a new note.
+        r.type_text("!")
+        send(mut r, .StartNew)
+        send(mut r, .NameNew("flushed"))
+        send(mut r, .CreateNew)
+        assert std.sys.Fs.read_text("/v/welcome.md")? == "start one two!"
+        assert r.s.note.rel == "flushed.md"
+
+        // External conflict pauses autosave without overwriting external edits.
+        r.focus_editor()
+        r.type_text("local")
+        write("/v/flushed.md", "external edit")?
+        r.advance_ms(800)
+        assert std.sys.Fs.read_text("/v/flushed.md")? == "external edit"
+        assert r.s.note.disk is .Changed(_) && r.s.save_badge() == .Conflict
+        assert r.shows(lower().child("main").child("banner"))
+    }
+}
+
+test "empty directory startup, nested folder creation, sidebar tree, live reload, and switching vaults" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/empty")?
+        let r = Rig { s: start(.Some("/empty")), w: ui.Scene.open<Msg>(2048, W, H), sh: ui.FakeShell {} }
+        r.frame()
+        assert r.s.has_vault() && r.s.note.rel.is_empty() && r.s.vault.entries.is_empty()
+        assert r.shows(lower().child("sidebar").child("tree").child("empty_vault"))
+
+        // External file added to empty vault is detected by Poll without crashing.
+        write("/empty/first.md", "# First")?
+        send(mut r, .Poll)
+        assert r.s.vault.entries.any({ e => e.rel == "first.md" })
+
+        // Create nested folder via + Folder button and validate bad/duplicate names.
+        assert r.click(lower().child("sidebar").child("new").child("actions").child("new_folder"))
+        assert r.s.naming_folder && r.shows(new_field_id())
+        send(mut r, .NameNew("../bad"))
+        send(mut r, .CreateNew)
+        assert r.s.naming is .Some("../bad") && r.s.status.contains("`..`")
+        send(mut r, .NameNew("guides/deep"))
+        send(mut r, .CreateNew)
+        assert r.s.naming is .None && !r.s.naming_folder
+        assert r.s.vault.entries.any({ e => e.rel == "guides" && e.is_dir })
+        assert r.s.vault.entries.any({ e => e.rel == "guides/deep" && e.is_dir })
+        send(mut r, .StartNewFolder)
+        send(mut r, .NameNew("guides"))
+        send(mut r, .CreateNew)
+        assert r.s.status.contains("exists")
+        send(mut r, .CancelNew)
+
+        // Create a note inside a folder via its inline + button.
+        let tree = lower().child("sidebar").child("tree")
+        assert r.click(tree.index(1).child("add"))
+        assert r.s.naming == .Some("guides/deep/")
+        send(mut r, .NameNew("guides/deep/setup"))
+        send(mut r, .CreateNew)
+        assert r.s.note.rel == "guides/deep/setup.md"
+        assert std.sys.Fs.exists("/empty/guides/deep/setup.md")?
+
+        // Collapse and expand parent folder.
+        assert r.click(tree.index(0).child("open"))
+        assert !r.shows(tree.index(1)) && !r.shows(tree.index(2))
+        assert r.click(tree.index(0).child("open"))
+        assert r.shows(tree.index(1)) && r.shows(tree.index(2))
+
+        // Nested directory live-reload polling picks up additions and removals.
+        write("/empty/guides/deep/live.md", "live")?
+        send(mut r, .Poll)
+        assert r.s.vault.entries.any({ e => e.rel == "guides/deep/live.md" })
+        std.sys.Fs.remove("/empty/guides/deep/live.md")?
+        send(mut r, .Poll)
+        assert !r.s.vault.entries.any({ e => e.rel == "guides/deep/live.md" })
+
+        // Switch vaults using Open Folder modal with ~ expansion, flushing edits first.
+        std.sys.Fs.make_dir_all("/home/user/notes")?
+        write("/home/user/notes/hello.md", "# Hello")?
+        r.focus_editor()
+        r.type_text("saved")
+        r.key(.Char { ch: 'o' }, ui.Mods { cmd: true, shift: true })
+        assert r.shows(open_dir_field_id())
+        send(mut r, .EditDirPath("~/notes"))
+        send(mut r, .ConfirmOpenDir)
+        assert r.s.open_dir is .None && r.s.vault.root == "/home/user/notes" && r.s.note.rel == "hello.md"
+        assert std.sys.Fs.read_text("/empty/guides/deep/setup.md")? == "# setup\n\nsaved"
+
+        // Switch vaults using Browse… (Desk.pick_folder).
+        std.sys.Fs.make_dir_all("/picked")?
+        write("/picked/one.md", "# One")?
+        write("/picked_dir", "/picked")?
+        send(mut r, .OpenDirDialog)
+        assert r.click(ui.key("root").child("open_dir").child("card").child("actions").child("browse"))
+        assert r.s.vault.root == "/picked" && r.s.note.rel == "one.md"
+
+        // Unresolved conflict blocks switching vaults.
+        r.focus_editor()
+        r.type_text("mine")
+        write("/picked/one.md", "theirs")?
+        send(mut r, .Poll)
+        send(mut r, .OpenDirDialog)
+        send(mut r, .EditDirPath("~/notes"))
+        send(mut r, .ConfirmOpenDir)
+        assert r.s.vault.root == "/picked" && r.s.status.contains("conflicted")
+    }
 }

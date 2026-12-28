@@ -87,11 +87,60 @@ test "a click sets the caret and a double click selects a word" {
     let _ = e.handle(.Press { x, y: TEXT_TOP + 3.0, clicks: 1, extend: false }, GRID)
     assert e.sel.caret == 6 && e.sel.anchor == 6
     let _ = e.handle(.Drag { x: GUTTER_W + 16.0, y: TEXT_TOP + LINE_H + 2.0 }, GRID)
+    let _ = e.handle(.Release, GRID)
     assert e.selected() == "world\nne"
     let _ = e.handle(.Press { x, y: TEXT_TOP + 3.0, clicks: 2, extend: false }, GRID)
+    let _ = e.handle(.Release, GRID)
     assert e.selected() == "world"
     let _ = e.handle(.Press { x, y: TEXT_TOP + 3.0, clicks: 3, extend: false }, GRID)
+    let _ = e.handle(.Release, GRID)
     assert e.selected() == "hello world\n"
+}
+
+test "dragging without pressing or after release does not select text" {
+    let e = Editor.new("hello world\nsecond line")
+    e.select(2, 2)
+    let _ = e.handle(.Drag { x: GUTTER_W + 80.0, y: TEXT_TOP + LINE_H + 2.0 }, GRID)
+    assert e.sel.anchor == 2 && e.sel.caret == 2 && e.selected().is_empty() && !e.dragging
+
+    let _ = e.handle(.Press { x: GUTTER_W + 16.0, y: TEXT_TOP + 3.0, clicks: 1, extend: false }, GRID)
+    assert e.dragging && e.sel.caret == 2
+    let _ = e.handle(.Release, GRID)
+    assert !e.dragging
+    let _ = e.handle(.Drag { x: GUTTER_W + 80.0, y: TEXT_TOP + LINE_H + 2.0 }, GRID)
+    assert e.sel.anchor == 2 && e.sel.caret == 2 && e.selected().is_empty()
+}
+
+test "focus loss clears drag state and Shift extends selection" {
+    let e = Editor.new("alpha beta gamma")
+    let _ = e.handle(.Press { x: GUTTER_W + 16.0, y: TEXT_TOP + 3.0, clicks: 1, extend: false }, GRID)
+    let _ = e.handle(.Drag { x: GUTTER_W + 40.0, y: TEXT_TOP + 3.0 }, GRID)
+    assert e.dragging && e.selected() == "pha"
+    let _ = e.handle(.Focus(false), GRID)
+    assert !e.dragging
+    let _ = e.handle(.Drag { x: GUTTER_W + 96.0, y: TEXT_TOP + 3.0 }, GRID)
+    assert e.selected() == "pha"
+
+    let _ = e.handle(.Press { x: GUTTER_W + 80.0, y: TEXT_TOP + 3.0, clicks: 1, extend: true }, GRID)
+    let _ = e.handle(.Release, GRID)
+    assert e.sel.anchor == 2 && e.sel.caret == 10 && e.selected() == "pha beta"
+}
+
+test "hit testing, reveal, and scroll clamping respect scaled grid metrics" {
+    let scaled = Grid.scaled(400.0, 200.0, 12.0, 30.0, 78.0, 15.0, 24.0)
+    assert scaled.cols == 24
+    let e = Editor.new("abcd\nefgh\nijkl")
+    assert e.hit(78.0 + 2.0 * 12.0 + 1.0, 15.0 + 30.0 + 5.0, scaled) == 7
+
+    let many = ""
+    for i in 0..40 { many.push("line $i\n") }
+    let e2 = Editor.new(many)
+    e2.select(e2.text().len(), e2.text().len())
+    e2.reveal(scaled)
+    assert e2.scroll > 900.0
+    let _ = e2.handle(.Scroll(10000.0), scaled)
+    let max_scroll = e2.rows.len().to_f32() * scaled.line_h + 2.0 * scaled.text_top - scaled.height * 0.66
+    assert e2.scroll <= max_scroll + 0.01
 }
 
 test "long lines wrap after a space and the caret crosses each wrap" {
