@@ -39,9 +39,8 @@ pub fn main() -> u8 {
             if !more { return 0 }
             if r.find_slot(ui.app.MAIN) is .Some(ix) {
                 let need_jump = s.jump is .Some(_)
-                let want_cursor: ui.PointerCursor = if s.wants_resize_cursor() { .ResizeEW } else { .Default }
                 if r.take_slot(ix) is .Some(slot) {
-                    let _ = slot.sh.set_cursor(want_cursor)
+                    let _ = slot.sh.set_cursor(desired_cursor(s, slot.session.scene))
                     if s.jump is .Some(block) {
                         // The first turn draws the new note, and the second turn can scroll it.
                         let done = s.jump_tries > 2 || s.mode is .Edit

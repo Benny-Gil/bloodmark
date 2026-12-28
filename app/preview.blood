@@ -132,7 +132,7 @@ priv fn draw_properties(s: Shell, mut v: ui.View<Msg>, p: Place, fm: bm.doc.Fron
     let key_w = 110.0 * us
     let val_w = if width > 150.0 * us { width - 150.0 * us } else { 40.0 }
     v.col("properties", ui.Box { w: .Fixed(width), gap: 4.0 * us, pad: ui.Insets.xy(14.0 * us, 8.0 * us), style: card }) { mut v =>
-        v.row("head", ui.Box { h: .Fixed(24.0 * us), gap: 6.0 * us, align: .Center }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(24.0 * us), gap: 6.0 * us, align: .Center, style: v.style(ui.Style { hover_bg: .Some(wash(inner, k.text, 0.06)), radius: 4.0 * us }) }) { mut v =>
             v.on_click(.ToggleProperties)
             v.system_symbol("arrow", if s.properties_open { "chevron.down" } else { "chevron.right" }, 14.0 * us, 10.0 * us, 2, .Color { color: k.muted })
             v.text("title", "Properties", v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(12.5 * us, ui.FACE_SEMIBOLD) }))
@@ -186,7 +186,7 @@ priv fn draw_callout(s: Shell, mut v: ui.View<Msg>, p: Place, at: u64, c: bm.doc
     let text_w = width - bar_w - 2.0 * pad_x
     v.col("callout", ui.Box { w: .Fixed(width), pad: ui.Insets { left: bar_w }, style: bar }) { mut v =>
         v.col("card", ui.Box { w: .Fixed(width - bar_w), gap: 8.0 * us, pad: ui.Insets.xy(pad_x, 10.0 * us), style: inner }) { mut v =>
-            v.row("head", ui.Box { w: .Fixed(text_w), gap: 8.0 * us, align: .Center }) { mut v =>
+            v.row("head", ui.Box { w: .Fixed(text_w), gap: 8.0 * us, align: .Center, style: v.style(ui.Style { hover_bg: if c.foldable { .Some(wash(fill, tone, 0.08)) } else { .None }, radius: 4.0 * us }) }) { mut v =>
                 if c.foldable { v.on_click(.ToggleFold { rel: p.rel.clone(), at, open: !open }) }
                 v.system_symbol("icon", symbol, 18.0 * ts, 14.0 * ts, 2, .Color { color: tone })
                 let spec = TextSpec { size: 14.5 * ts, face: ui.FACE_SEMIBOLD, color: tone, lead: 1.4 }

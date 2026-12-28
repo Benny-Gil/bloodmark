@@ -23,15 +23,25 @@ pub fn draw_editor(s: Shell, mut v: ui.View<Msg>, k: Look, width: f32, height: f
     }
     v.describe(0, e.text())
     let dragging = e.dragging
-    v.on_input { move ev => editor_reply(move ev, grid, dragging) }
+    let text_hovered = s.editor_text_hovered
+    v.on_input { move ev => editor_reply(move ev, grid, dragging, text_hovered) }
 }
 
-priv fn editor_reply(move ev: ui.InputEvent, grid: Grid, dragging: bool) -> ui.Reply<Msg> {
+priv fn editor_reply(move ev: ui.InputEvent, grid: Grid, dragging: bool, text_hovered: bool) -> ui.Reply<Msg> {
+    let in_text = ev.x >= grid.gutter_w
     let event: EditorEvent = match ev.kind {
         .Down { button, clicks } => if button is .Left { .Press { x: ev.x, y: ev.y, clicks, extend: ev.mods.shift } } else { return .Pass }
-        .Move => if dragging { .Drag { x: ev.x, y: ev.y } } else { return .Pass }
-        .Up { button } => if button is .Left && dragging { .Release } else { return .Pass }
-        .Cancel | .Leave => if dragging { .Release } else { return .Pass }
+        .Move => {
+            if dragging {
+                .Drag { x: ev.x, y: ev.y }
+            } else if in_text != text_hovered {
+                return .Send(.EditorTextHover(in_text))
+            } else {
+                return .Pass
+            }
+        }
+        .Up { button } => if button is .Left && dragging { return .Send(.EditorRelease { in_text }) } else { return .Pass }
+        .Cancel | .Leave => if dragging || text_hovered { return .Send(.EditorLeave) } else { return .Pass }
         .Wheel { dy, precise, .. } => .Scroll(if precise { dy } else { dy * grid.line_h })
         .Key { key, .. } => if editor_wants(key, ev.mods) { .Key { key, mods: ev.mods } } else { return .Pass }
         .Text { text } => .Text(text.clone())

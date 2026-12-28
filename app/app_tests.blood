@@ -311,7 +311,8 @@ test "a save of the app does not look like an external change" {
         send(mut r, .Poll)
         r.focus_editor()
         r.type_text(" more")
-        assert r.click(bar().child("save"))
+        assert !r.shows(bar().child("save"))
+        r.cmd('s')
         assert !r.s.note.dirty && std.sys.Fs.read_text("/v/welcome.md")? == "text more"
         r.type_text("!")
         send(mut r, .Poll)
@@ -1067,5 +1068,230 @@ test "sidebar divider supports hover, drag clamping, traffic-light invariant, ca
         r.input(.Down { x: cx, y: cy })
         r.input(.Up { x: cx, y: cy })
         assert r.s.sidebar_w == DEFAULT_SIDEBAR_W && !r.s.resizing_sidebar
+    }
+}
+
+priv fn cursor_at(mut r: Rig, x: f32, y: f32) -> ui.PointerCursor needs { std.sys.Fs } {
+    r.input(.Move { x, y })
+    desired_cursor(r.s, r.w)
+}
+
+priv fn cursor_on(mut r: Rig, id: ui.Id) -> ui.PointerCursor needs { std.sys.Fs } {
+    let .Some(at) = r.w.rect_of(id) else {
+        assert false
+        return .Default
+    }
+    cursor_at(mut r, at.x + at.w / 2.0, at.y + at.h / 2.0)
+}
+
+test "hover cursors match macOS conventions across editor, dividers, controls, preview, banners, and modals" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v/deep")?
+        write("/v/other.md", "# Other\n\nbody")?
+        write("/v/deep/inner.md", "# Inner")?
+        write("/v/embedded.md", "- [ ] Nested task")?
+        let rich = "---\ntitle: Cursor\n---\n\nPlain with [[other]] and [web](https://example.com)\n\n- [ ] Task\n\n> [!note]+ Fold\n> Body\n\n> [!tip] Static\n> Tip\n\n![[embedded]]\n\n![[missing_note]]\n\n![[welcome]]\n"
+        write("/v/welcome.md", rich)?
+        let r = Rig { s: start(.Some("/v")), w: ui.Scene.open<Msg>(2048, W, H), sh: ui.FakeShell {} }
+        r.frame()
+
+        // Editor text area shows Text cursor; line-number gutter shows Default.
+        let .Some(ed) = r.w.rect_of(editor_id()) else { assert false; return }
+        assert cursor_at(mut r, ed.x + r.s.editor_gutter_w() + 24.0, ed.y + r.s.editor_text_top() + 8.0) == .Text
+        assert cursor_at(mut r, ed.x + 12.0, ed.y + r.s.editor_text_top() + 8.0) == .Default
+        // Moving back to text area then onto empty toolbar chrome resets cleanly to Default.
+        assert cursor_at(mut r, ed.x + r.s.editor_gutter_w() + 24.0, ed.y + r.s.editor_text_top() + 8.0) == .Text
+        assert cursor_at(mut r, 20.0, 20.0) == .Default
+
+        // Active editor text drag locks Text cursor even when dragged over preview; releasing in gutter resets to Default.
+        let .Some(pr) = r.w.rect_of(panes().child("preview")) else { assert false; return }
+        let tx = ed.x + r.s.editor_gutter_w() + 24.0
+        let ty = ed.y + r.s.editor_text_top() + 8.0
+        r.input(.Tick { now_ns: 600_000_000 })
+        r.input(.Move { x: tx, y: ty })
+        r.input(.Down { x: tx, y: ty })
+        assert cursor_at(mut r, pr.x + 40.0, ty) == .Text
+        r.input(.Up { x: ed.x + 8.0, y: ty })
+        assert !r.s.note.editor.dragging && desired_cursor(r.s, r.w) == .Default
+
+        // Split divider and sidebar divider show ResizeEW on hover and stay locked during active drag over editor/preview.
+        let sdiv = lower().child("sidebar_divider")
+        let pdiv = panes().child("divider")
+        assert cursor_on(mut r, pdiv) == .ResizeEW
+        let .Some(pd) = r.w.rect_of(pdiv) else { assert false; return }
+        r.input(.Tick { now_ns: 1_200_000_000 })
+        r.input(.Down { x: pd.x + pd.w / 2.0, y: pd.y + 40.0 })
+        assert cursor_at(mut r, ed.x + 80.0, pd.y + 40.0) == .ResizeEW
+        assert cursor_at(mut r, pr.x + 80.0, pd.y + 40.0) == .ResizeEW
+        r.input(.Cancel)
+        assert !r.s.resizing_split && cursor_at(mut r, 20.0, 20.0) == .Default
+
+        // Releasing a clamped split drag outside the divider clears hover and restores Default cursor.
+        let .Some(pd2) = r.w.rect_of(pdiv) else { assert false; return }
+        r.input(.Tick { now_ns: 1_800_000_000 })
+        assert cursor_on(mut r, pdiv) == .ResizeEW
+        r.input(.Down { x: pd2.x + pd2.w / 2.0, y: pd2.y + 40.0 })
+        assert cursor_at(mut r, W - 10.0, pd2.y + 40.0) == .ResizeEW
+        r.input(.Up { x: W - 10.0, y: pd2.y + 40.0 })
+        assert !r.s.resizing_split && !r.s.split_hovered && desired_cursor(r.s, r.w) == .Default
+        send(mut r, .ResetSplit)
+
+        assert cursor_on(mut r, sdiv) == .ResizeEW
+        let .Some(sd) = r.w.rect_of(sdiv) else { assert false; return }
+        r.input(.Tick { now_ns: 2_400_000_000 })
+        r.input(.Down { x: sd.x + sd.w / 2.0, y: sd.y + 40.0 })
+        assert cursor_at(mut r, ed.x + 80.0, sd.y + 40.0) == .ResizeEW
+        r.input(.Cancel)
+        assert !r.s.resizing_sidebar && cursor_at(mut r, 20.0, 20.0) == .Default
+
+        // Toolbar buttons show Pointer; clean Save shows Default; empty chrome shows Default.
+        assert cursor_on(mut r, bar().child("sidebar")) == .Pointer
+        assert cursor_on(mut r, bar().child("switch")) == .Pointer
+        assert cursor_on(mut r, bar().child("open_dir")) == .Pointer
+        assert cursor_on(mut r, bar().child("modes").child("edit")) == .Pointer
+        assert cursor_on(mut r, bar().child("modes").child("split")) == .Pointer
+        assert cursor_on(mut r, bar().child("modes").child("preview")) == .Pointer
+        assert cursor_on(mut r, bar().child("theme")) == .Pointer
+        assert !r.shows(bar().child("save"))
+
+        // Sidebar buttons, folder rows, inline +, note rows show Pointer; empty sidebar space shows Default.
+        let sb = lower().child("sidebar")
+        let actions = sb.child("new").child("actions")
+        let tree = sb.child("tree")
+        assert cursor_on(mut r, actions.child("start")) == .Pointer
+        assert cursor_on(mut r, actions.child("new_folder")) == .Pointer
+        assert cursor_on(mut r, tree.index(0).child("open")) == .Pointer
+        assert cursor_on(mut r, tree.index(0).child("add")) == .Pointer
+        assert cursor_on(mut r, tree.index(2)) == .Pointer
+        let .Some(sbr) = r.w.rect_of(sb) else { assert false; return }
+        assert cursor_at(mut r, sbr.x + 20.0, sbr.y + sbr.h - 20.0) == .Default
+
+        // Sidebar inline input field shows Text cursor.
+        send(mut r, .StartNew)
+        assert cursor_on(mut r, new_field_id()) == .Text
+        send(mut r, .CancelNew)
+
+        // Collapsed sidebar exposes toolbar New Note and New Folder buttons with Pointer cursor.
+        send(mut r, .ToggleSidebar)
+        assert cursor_on(mut r, bar().child("new_note")) == .Pointer
+        assert cursor_on(mut r, bar().child("new_folder")) == .Pointer
+        send(mut r, .ToggleSidebar)
+
+        // Preview interactive elements show Pointer; static elements show Default.
+        assert cursor_on(mut r, preview_id(r.s).child("doc").child("properties").child("head")) == .Pointer
+        let p_line = block(r.s, 0).child("text").index(0)
+        assert cursor_on(mut r, p_line.child("p0")) == .Default
+        assert cursor_on(mut r, p_line.child("p1")) == .Pointer
+        assert cursor_on(mut r, p_line.child("p3")) == .Pointer
+        assert cursor_on(mut r, block(r.s, 1).child("list").index(0).child("mark").child("check")) == .Pointer
+        assert cursor_on(mut r, block(r.s, 2).child("callout").child("card").child("head")) == .Pointer
+        assert cursor_on(mut r, block(r.s, 3).child("callout").child("card").child("head")) == .Default
+        assert scroll_to_block(mut r.w, r.s, 4)
+        r.frame()
+        assert cursor_on(mut r, block(r.s, 4).child("embed").child("open")) == .Pointer
+        assert cursor_on(mut r, block(r.s, 4).child("embed").child("body").index(0).child("list").index(0).child("mark").child("check")) == .Default
+        assert cursor_on(mut r, block(r.s, 5).child("file")) == .Default
+        assert cursor_on(mut r, block(r.s, 6).child("file")) == .Pointer
+
+        // Status bar zoom controls show Pointer when enabled and Default at min/max bounds; static text stays Default.
+        let status = lower().child("main").child("status")
+        assert cursor_on(mut r, status.child("font_ctrl").child("minus")) == .Pointer
+        assert cursor_on(mut r, status.child("font_ctrl").child("value")) == .Pointer
+        assert cursor_on(mut r, status.child("font_ctrl").child("plus")) == .Pointer
+        assert cursor_on(mut r, status.child("ui_ctrl").child("minus")) == .Pointer
+        assert cursor_on(mut r, status.child("ui_ctrl").child("value")) == .Pointer
+        assert cursor_on(mut r, status.child("ui_ctrl").child("plus")) == .Pointer
+        assert cursor_on(mut r, status.child("caret")) == .Default
+        assert cursor_on(mut r, status.child("save_state")) == .Default
+
+        r.s.font_size = MIN_FONT_SIZE
+        r.s.ui_scale_pct = MIN_UI_SCALE_PCT
+        r.frame()
+        assert cursor_on(mut r, status.child("font_ctrl").child("minus")) == .Default
+        assert cursor_on(mut r, status.child("font_ctrl").child("plus")) == .Pointer
+        assert cursor_on(mut r, status.child("ui_ctrl").child("minus")) == .Default
+        assert cursor_on(mut r, status.child("ui_ctrl").child("plus")) == .Pointer
+
+        r.s.font_size = MAX_FONT_SIZE
+        r.s.ui_scale_pct = MAX_UI_SCALE_PCT
+        r.frame()
+        assert cursor_on(mut r, status.child("font_ctrl").child("plus")) == .Default
+        assert cursor_on(mut r, status.child("font_ctrl").child("minus")) == .Pointer
+        assert cursor_on(mut r, status.child("ui_ctrl").child("plus")) == .Default
+        assert cursor_on(mut r, status.child("ui_ctrl").child("minus")) == .Pointer
+        send(mut r, .FontReset)
+        send(mut r, .UiScaleReset)
+
+        // Dirty note triggers conflict banner buttons (Pointer) while banner text stays Default.
+        r.focus_editor()
+        r.type_text("!")
+        write("/v/welcome.md", "external")?
+        send(mut r, .Poll)
+        let banner = lower().child("main").child("banner")
+        assert cursor_on(mut r, banner.child("reload")) == .Pointer
+        assert cursor_on(mut r, banner.child("dismiss")) == .Pointer
+        assert cursor_on(mut r, banner.child("words").child("text")) == .Default
+
+        // Quick Switcher modal: field -> Text, hit row -> Pointer, shade -> Default (never leaks editor Text).
+        send(mut r, .OpenSwitcher)
+        assert cursor_on(mut r, switcher_field_id()) == .Text
+        assert cursor_on(mut r, ui.key("root").child("switcher").child("card").child("hits").index(0)) == .Pointer
+        assert cursor_at(mut r, 10.0, 10.0) == .Default
+        send(mut r, .CloseSwitcher)
+
+        // Open Folder modal: field -> Text, buttons -> Pointer, shade -> Default.
+        send(mut r, .OpenDirDialog)
+        assert cursor_on(mut r, open_dir_field_id()) == .Text
+        let od = ui.key("root").child("open_dir").child("card").child("actions")
+        assert cursor_on(mut r, od.child("browse")) == .Pointer
+        assert cursor_on(mut r, od.child("cancel")) == .Pointer
+        assert cursor_on(mut r, od.child("open")) == .Pointer
+        assert cursor_at(mut r, 10.0, 10.0) == .Default
+        send(mut r, .CloseDirDialog)
+
+        // Close dialog: buttons -> Pointer, shade -> Default.
+        r.s.closing = true
+        r.frame()
+        let cl = ui.key("root").child("closing").child("card").child("actions")
+        assert cursor_on(mut r, cl.child("discard")) == .Pointer
+        assert cursor_on(mut r, cl.child("cancel")) == .Pointer
+        assert cursor_on(mut r, cl.child("save")) == .Pointer
+        assert cursor_at(mut r, 10.0, 10.0) == .Default
+    }
+}
+
+test "sidebar add note and add folder buttons stay visible and unclipped across widths and zoom levels" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("# Hello\n\nworld")?
+        let sb_id = lower().child("sidebar")
+        let actions_id = sb_id.child("new").child("actions")
+        let note_id = actions_id.child("start")
+        let folder_id = actions_id.child("new_folder")
+        let tree_id = sb_id.child("tree")
+
+        for sw in [160.0f32, 240.0, 420.0] {
+            for pct in [80u64, 100, 130, 150] {
+                r.s.sidebar_w = sw
+                r.s.ui_scale_pct = pct
+                r.frame()
+                let .Some(sb) = r.w.rect_of(sb_id) else { assert false; return }
+                let .Some(nr) = r.w.rect_of(note_id) else { assert false; return }
+                let .Some(fr) = r.w.rect_of(folder_id) else { assert false; return }
+                let .Some(tr) = r.w.rect_of(tree_id) else { assert false; return }
+                assert nr.w >= 50.0 && nr.h >= 20.0
+                assert fr.w >= 50.0 && fr.h >= 20.0
+                assert nr.x >= sb.x && nr.x + nr.w <= fr.x
+                assert fr.x + fr.w <= sb.x + sb.w
+                assert nr.y + nr.h <= tr.y && fr.y + fr.h <= tr.y
+            }
+        }
+
+        // With no vault open, both buttons remain visible and clicking Note opens the Open Folder modal.
+        let nv = Rig { s: start(.Some("/missing")), w: ui.Scene.open<Msg>(2048, W, H), sh: ui.FakeShell {} }
+        nv.frame()
+        assert !nv.s.has_vault()
+        assert nv.shows(note_id) && nv.shows(folder_id)
+        assert nv.click(note_id)
+        assert nv.s.open_dir == .Some("") && nv.s.status.contains("Open a folder")
     }
 }

@@ -14,6 +14,56 @@ priv const CMD_OPT_SHIFT: ui.Mods = ui.Mods { cmd: true, opt: true, shift: true 
 pub fn switcher_field_id() -> ui.Id { ui.key("root").child("switcher").child("card").child("query") }
 pub fn new_field_id() -> ui.Id { ui.key("root").child("body").child("lower").child("sidebar").child("new").child("name") }
 pub fn open_dir_field_id() -> ui.Id { ui.key("root").child("open_dir").child("card").child("path") }
+pub fn split_divider_id() -> ui.Id { ui.key("root").child("body").child("lower").child("main").child("panes").child("divider") }
+pub fn sidebar_divider_id() -> ui.Id { ui.key("root").child("body").child("lower").child("sidebar_divider") }
+
+pub fn is_disabled_control(s: Shell, id: ui.Id) -> bool {
+    let status_id = ui.key("root").child("body").child("lower").child("main").child("status")
+    let fc = status_id.child("font_ctrl")
+    if id == fc.child("minus") { return s.font_size <= MIN_FONT_SIZE }
+    if id == fc.child("plus") { return s.font_size >= MAX_FONT_SIZE }
+    let uc = status_id.child("ui_ctrl")
+    if id == uc.child("minus") { return s.ui_scale_pct <= MIN_UI_SCALE_PCT }
+    if id == uc.child("plus") { return s.ui_scale_pct >= MAX_UI_SCALE_PCT }
+    false
+}
+
+priv fn modal_cursor(s: Shell, hid: ui.Id) -> ui.PointerCursor {
+    if hid.is_none() { return .Default }
+    let root = ui.key("root")
+    if s.closing {
+        let a = root.child("closing").child("card").child("actions")
+        return if hid == a.child("discard") || hid == a.child("cancel") || hid == a.child("save") { .Pointer } else { .Default }
+    }
+    if s.open_dir is .Some(_) {
+        if hid == open_dir_field_id() { return .Text }
+        let a = root.child("open_dir").child("card").child("actions")
+        return if hid == a.child("browse") || hid == a.child("cancel") || hid == a.child("open") { .Pointer } else { .Default }
+    }
+    if s.switcher is .Some(w) {
+        if hid == switcher_field_id() { return .Text }
+        let hits = root.child("switcher").child("card").child("hits")
+        for i in 0..w.hits.len() {
+            if hid == hits.index(i) { return .Pointer }
+        }
+        return .Default
+    }
+    .Default
+}
+
+pub fn desired_cursor(s: Shell, w: ui.Scene<Msg>) -> ui.PointerCursor {
+    if s.resizing_split || s.resizing_sidebar { return .ResizeEW }
+    if s.note.editor.dragging { return .Text }
+    let hid = w.hovered()
+    if s.has_modal() { return modal_cursor(s, hid) }
+    if s.wants_resize_cursor() { return .ResizeEW }
+    if hid.is_none() { return .Default }
+    if (s.mode is .Split && hid == split_divider_id()) || (s.sidebar && hid == sidebar_divider_id()) { return .ResizeEW }
+    if hid == editor_id() { return if !(s.mode is .Preview) && s.editor_text_hovered { .Text } else { .Default } }
+    if hid == new_field_id() { return .Text }
+    if is_disabled_control(s, hid) { return .Default }
+    .Pointer
+}
 
 pub fn toolbar_height(s: Shell) -> f32 {
     let scaled = TOOLBAR_H * s.ui_scale()
@@ -209,6 +259,10 @@ priv fn draw_toolbar(s: Shell, mut v: ui.View<Msg>, k: Look, win_w: f32, tb_h: f
         icon_button(mut v, k, us, "sidebar", "sidebar.left", "Sidebar (Command B)", s.sidebar, .ToggleSidebar)
         icon_button(mut v, k, us, "switch", "magnifyingglass", "Quick switcher (Command O)", false, .OpenSwitcher)
         icon_button(mut v, k, us, "open_dir", "folder", "Open folder (Command Shift O)", false, .OpenDirDialog)
+        if !s.sidebar {
+            icon_button(mut v, k, us, "new_note", "doc.badge.plus", "New note (Command N)", false, .StartNew)
+            icon_button(mut v, k, us, "new_folder", "folder.badge.plus", "New folder (Command Shift N)", false, .StartNewFolder)
+        }
         let title_text = if !s.note.rel.is_empty() { s.note.rel } else if s.has_vault() { folder_label(s.vault.root) } else { "Welcome" }
         v.row("title", ui.Box { gap: 6.0 * us, align: .Center, pad: ui.Insets { left: 6.0 * us }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             v.text("path", title_text, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(13.5 * us, ui.FACE_MEDIUM) }))
@@ -225,16 +279,6 @@ priv fn draw_toolbar(s: Shell, mut v: ui.View<Msg>, k: Look, win_w: f32, tb_h: f
             mode_button(mut v, k, us, s.mode, .Preview, "preview", "Preview")
         }
         icon_button(mut v, k, us, "theme", if s.dark { "sun.max" } else { "moon" }, if s.dark { "Light theme" } else { "Dark theme" }, false, .ToggleTheme)
-        let conflict = s.note.disk is .Changed(_)
-        let save_bg = if conflict { k.danger } else if s.note.dirty { k.accent } else { k.raised }
-        let save_fg = if conflict || s.note.dirty { k.on_accent } else { k.muted }
-        let save = v.style(ui.Style {
-            bg: .Some(save_bg)
-            color: .Some(save_fg)
-            radius: 6.0 * us
-            font: ui.Font.aligned(13.0 * us, ui.FACE_MEDIUM, .Center)
-        })
-        v.button_box("save", "Save", .Fixed(56.0 * us), .Fixed(28.0 * us), save, .Save)
     }
     v.rect("edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(k.border) }) })
 }
@@ -257,7 +301,8 @@ priv fn draw_sidebar(s: Shell, mut v: ui.View<Msg>, k: Look, side_w: f32, height
     let panel = v.style(ui.Style { bg: .Some(k.panel) })
     v.col("sidebar", ui.Box { w: .Fixed(side_w), h: .Fixed(height), style: panel }) { mut v =>
         draw_new_note(s, mut v, k, us)
-        v.scroll("tree", ui.Box { h: .Fill, gap: 1.0 * us, pad: ui.Insets { left: 8.0 * us, right: 8.0 * us, bottom: 16.0 * us } }) { mut v =>
+        v.rect("sep", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(k.border) }) })
+        v.scroll("tree", ui.Box { h: .Fill, gap: 1.0 * us, pad: ui.Insets { left: 8.0 * us, right: 8.0 * us, top: 6.0 * us, bottom: 16.0 * us } }) { mut v =>
             if !s.has_vault() {
                 v.col("no_vault", ui.Box { gap: 8.0 * us, pad: ui.Insets.all(8.0 * us) }) { mut v =>
                     v.text("none", "No vault is open.", v.style(ui.Style { color: .Some(k.faint), font: ui.Font.sized(13.0 * us, ui.FACE_REGULAR) }))
@@ -320,6 +365,28 @@ priv fn draw_entry(s: Shell, mut v: ui.View<Msg>, k: Look, us: f32, ix: u64, e: 
     }
 }
 
+priv struct SidebarAction { key: str, symbol: str, label: str, tip: str }
+
+priv fn sidebar_action_button(mut v: ui.View<Msg>, k: Look, us: f32, a: SidebarAction, move msg: Msg) {
+    let bg = if k.dark { k.raised } else { k.bg }
+    let hover = if k.dark { wash(k.raised, k.text, 0.09) } else { k.raised }
+    let style = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        border: .Some(k.border)
+        hover_border: .Some(wash(k.border, k.text, 0.22))
+        border_w: 1.0
+        radius: 6.0 * us
+        clip_children: true
+    })
+    v.row(a.key, ui.Box { w: .Fill, h: .Fixed(28.0 * us), gap: 3.0 * us, align: .Center, justify: .Center, pad: ui.Insets.xy(4.0 * us, 0.0), style }) { mut v =>
+        v.on_click(move msg)
+        v.system_symbol("icon", a.symbol, 13.0 * us, 11.0 * us, 2, .Color { color: k.accent })
+        v.text("label", a.label, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(12.0 * us, ui.FACE_MEDIUM) }))
+    }
+    v.describe(0, a.tip)
+}
+
 priv fn draw_new_note(s: Shell, mut v: ui.View<Msg>, k: Look, us: f32) {
     v.col("new", ui.Box { pad: ui.Insets.all(8.0 * us) }) { mut v =>
         if s.naming is .Some(name) {
@@ -329,10 +396,9 @@ priv fn draw_new_note(s: Shell, mut v: ui.View<Msg>, k: Look, us: f32) {
             v.on_key(.Enter, ui.Mods {}, .CreateNew)
             v.on_key(.Escape, ui.Mods {}, .CancelNew)
         } else {
-            let style = v.style(ui.Style { bg: .Some(k.panel), hover_bg: .Some(k.raised), color: .Some(k.muted), radius: 6.0 * us, pad: ui.Insets.xy(6.0 * us, 0.0), font: ui.Font.aligned(12.5 * us, ui.FACE_MEDIUM, .Center) })
-            v.row("actions", ui.Box { gap: 4.0 * us }) { mut v =>
-                v.button_box("start", "+ Note", .Fill, .Fixed(28.0 * us), style, .StartNew)
-                v.button_box("new_folder", "+ Folder", .Fill, .Fixed(28.0 * us), style, .StartNewFolder)
+            v.row("actions", ui.Box { gap: 6.0 * us }) { mut v =>
+                sidebar_action_button(mut v, k, us, SidebarAction { key: "start", symbol: "doc.badge.plus", label: "Note", tip: "New note (Command N)" }, .StartNew)
+                sidebar_action_button(mut v, k, us, SidebarAction { key: "new_folder", symbol: "folder.badge.plus", label: "Folder", tip: "New folder (Command Shift N)" }, .StartNewFolder)
             }
         }
     }
@@ -358,7 +424,7 @@ priv fn small_button(mut v: ui.View<Msg>, k: Look, us: f32, key: str, label: str
     v.button_box(key, label, .Fixed(width), .Fixed(26.0 * us), style, move msg)
 }
 
-priv fn scale_pill(mut v: ui.View<Msg>, k: Look, us: f32, key: str, prefix: str, readout: str, move dec: Msg, move reset: Msg, move inc: Msg) {
+priv fn scale_pill(mut v: ui.View<Msg>, k: Look, us: f32, key: str, prefix: str, readout: str, can_dec: bool, can_inc: bool, move dec: Msg, move reset: Msg, move inc: Msg) {
     let pill_h = if 22.0 * us < 20.0 { 20.0 } else { 22.0 * us }
     let btn_h = pill_h - 2.0
     let btn_w = if 22.0 * us < 20.0 { 20.0 } else { 22.0 * us }
@@ -366,14 +432,18 @@ priv fn scale_pill(mut v: ui.View<Msg>, k: Look, us: f32, key: str, prefix: str,
     let f_btn = if 12.0 * us < 10.5 { 10.5 } else { 12.0 * us }
     let f_val = if 11.5 * us < 10.0 { 10.0 } else { 11.5 * us }
     let frame = v.style(ui.Style { bg: .Some(k.raised), radius: 5.0 * us })
-    let btn = v.style(ui.Style { bg: .Some(k.raised), hover_bg: .Some(wash(k.raised, k.text, 0.10)), color: .Some(k.text), radius: 4.0 * us, pad: ui.Insets.zero(), font: ui.Font.aligned(f_btn, ui.FACE_MEDIUM, .Center) })
+    let btn_on = v.style(ui.Style { bg: .Some(k.raised), hover_bg: .Some(wash(k.raised, k.text, 0.10)), color: .Some(k.text), radius: 4.0 * us, pad: ui.Insets.zero(), font: ui.Font.aligned(f_btn, ui.FACE_MEDIUM, .Center) })
+    let btn_off = v.style(ui.Style { bg: .Some(k.raised), color: .Some(k.faint), radius: 4.0 * us, pad: ui.Insets.zero(), font: ui.Font.aligned(f_btn, ui.FACE_MEDIUM, .Center) })
     let val = v.style(ui.Style { bg: .Some(k.raised), hover_bg: .Some(wash(k.raised, k.text, 0.08)), color: .Some(k.muted), radius: 4.0 * us, pad: ui.Insets.zero(), font: ui.Font { tabular_digits: true, ..ui.Font.aligned(f_val, ui.FACE_MEDIUM, .Center) } })
     let tag = v.style(ui.Style { color: .Some(k.faint), font: ui.Font.sized(f_val, ui.FACE_REGULAR) })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(pill_h), gap: 2.0 * us, align: .Center, pad: ui.Insets.xy(5.0 * us, 0.0), style: frame }) { mut v =>
         v.text("label", prefix, tag)
-        v.button_box("minus", "−", .Fixed(btn_w), .Fixed(btn_h), btn, move dec)
+        v.button_box("minus", "−", .Fixed(btn_w), .Fixed(btn_h), if can_dec { btn_on } else { btn_off }, move dec)
+        v.describe(if can_dec { 0 } else { ui.DISABLED }, "Decrease $prefix")
         v.button_box("value", readout, .Fixed(val_w), .Fixed(btn_h), val, move reset)
-        v.button_box("plus", "+", .Fixed(btn_w), .Fixed(btn_h), btn, move inc)
+        v.describe(0, "Reset $prefix")
+        v.button_box("plus", "+", .Fixed(btn_w), .Fixed(btn_h), if can_inc { btn_on } else { btn_off }, move inc)
+        v.describe(if can_inc { 0 } else { ui.DISABLED }, "Increase $prefix")
     }
 }
 
@@ -396,8 +466,8 @@ priv fn draw_status(s: Shell, mut v: ui.View<Msg>, k: Look, status_h: f32) {
         }
         v.row("words", ui.Box { style: v.style(ui.Style { clip_children: true }) }) { mut v => v.text("text", s.status, ink) }
         let step = UI_SCALE_STEP_PCT.to_i64()
-        scale_pill(mut v, k, us, "font_ctrl", "Text", "${s.font_size}pt", .FontZoom(-1), .FontReset, .FontZoom(1))
-        scale_pill(mut v, k, us, "ui_ctrl", "UI", "${s.ui_scale_pct}%", .UiScale(-step), .UiScaleReset, .UiScale(step))
+        scale_pill(mut v, k, us, "font_ctrl", "Text", "${s.font_size}pt", s.font_size > MIN_FONT_SIZE, s.font_size < MAX_FONT_SIZE, .FontZoom(-1), .FontReset, .FontZoom(1))
+        scale_pill(mut v, k, us, "ui_ctrl", "UI", "${s.ui_scale_pct}%", s.ui_scale_pct > MIN_UI_SCALE_PCT, s.ui_scale_pct < MAX_UI_SCALE_PCT, .UiScale(-step), .UiScaleReset, .UiScale(step))
         if !s.note.rel.is_empty() || !s.has_vault() {
             let at = s.note.editor.sel.caret
             let row = s.note.editor.rows[s.note.editor.row_of(at)]

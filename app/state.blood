@@ -25,6 +25,9 @@ pub enum Msg {
     ToggleFold { rel: str, at: u64, open: bool }
     ToggleProperties
     Edit { event: EditorEvent, grid: Grid }
+    EditorTextHover(bool)
+    EditorRelease { in_text: bool }
+    EditorLeave
     WindowResize(f32)
     SplitHover(bool)
     SplitStart { grab: f32 }
@@ -145,6 +148,7 @@ pub struct Shell {
     pub resizing_sidebar: bool = false
     pub sidebar_hovered: bool = false
     priv sidebar_grab: f32 = 0.0
+    pub editor_text_hovered: bool = false
     pub viewport_w: f32 = 1280.0
 }
 
@@ -265,10 +269,14 @@ priv fn Shell.clear_resizing(mut s: Shell) {
     s.split_hovered = false
     s.resizing_sidebar = false
     s.sidebar_hovered = false
+    s.editor_text_hovered = false
 }
 
 pub fn Shell.has_vault(s: Shell) -> bool { !s.vault.root.is_empty() }
 pub fn Shell.can_autosave(s: Shell) -> bool { s.has_vault() && !s.note.rel.is_empty() && s.note.disk is .Same }
+pub fn Shell.has_modal(s: Shell) -> bool {
+    s.switcher is .Some(_) || s.open_dir is .Some(_) || s.closing
+}
 
 pub fn Shell.save_badge(s: Shell) -> SaveBadge {
     if !s.has_vault() || s.note.rel.is_empty() { return .None }
@@ -352,6 +360,15 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         .ToggleProperties => s.properties_open = !s.properties_open
         .Edit { event, grid } => s.edit(event, grid, mut cmds)
+        .EditorTextHover(on) => s.editor_text_hovered = on
+        .EditorRelease { in_text } => {
+            s.note.editor.dragging = false
+            s.editor_text_hovered = in_text
+        }
+        .EditorLeave => {
+            s.note.editor.dragging = false
+            s.editor_text_hovered = false
+        }
         .WindowResize(w) => {
             if w > 0.0 && (w - s.viewport_w > 1.0 || s.viewport_w - w > 1.0) {
                 s.viewport_w = w
@@ -378,6 +395,7 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         .SplitEnd => {
             s.resizing_split = false
+            s.split_hovered = false
             s.prepare()
             s.focus_editor(mut cmds)
         }
@@ -417,6 +435,7 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         .SidebarEnd => {
             s.resizing_sidebar = false
+            s.sidebar_hovered = false
             s.prepare()
             s.focus_editor(mut cmds)
         }
@@ -558,6 +577,9 @@ priv fn Shell.begin_new(mut s: Shell, seed: str, is_folder: bool, mut cmds: ui.C
         cmds.focus(new_field_id())
     } else {
         s.status = if is_folder { "Open a folder to create folders." } else { "Open a folder to create notes." }
+        s.clear_resizing()
+        s.open_dir = .Some("")
+        cmds.focus(open_dir_field_id())
     }
 }
 
@@ -647,6 +669,7 @@ priv fn Shell.edited(mut s: Shell, edits: Vec<ui.doc.EditDelta>, mut cmds: ui.Cm
 }
 
 priv fn Shell.edit(mut s: Shell, event: EditorEvent, grid: Grid, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Desk } {
+    if event is .Press { x, .. } { s.editor_text_hovered = x >= grid.gutter_w }
     if event is .Key { key, mods } {
         let chord = ui.edit_key(key, mods)
         if chord is .Copy | .Cut {
