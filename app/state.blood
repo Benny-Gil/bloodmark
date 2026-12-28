@@ -17,6 +17,8 @@ pub enum Msg {
     ToggleSidebar
     ToggleFolder(str)
     Open(str)
+    /// A full path from Finder or `open -a`: a note or a folder.
+    OpenPath(str)
     /// A click on a wikilink in the note `from`.
     Follow { from: str, target: str, heading: Option<str> }
     OpenUrl(str)
@@ -363,6 +365,9 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .Open(rel) => {
             s.switcher = .None
             if s.open(rel) { s.focus_editor(mut cmds) }
+        }
+        .OpenPath(path) => {
+            if s.open_path(path) { s.focus_editor(mut cmds) }
         }
         .Follow { from, target, heading } => {
             s.follow(from, target, heading)
@@ -1041,6 +1046,42 @@ priv fn Shell.open_vault(mut s: Shell, raw: str) -> bool needs { std.sys.Fs, Des
         s.status = "Enter a folder path to open."
         return false
     }
+    s.switch_vault(target)
+}
+
+/// Opens a path that another program sent. A path that Bloodmark cannot show leaves the
+/// open note as it is.
+priv fn Shell.open_path(mut s: Shell, path: str) -> bool needs { std.sys.Fs } {
+    let is_dir = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.kind is .Dir
+        .Err(_) => {
+            s.status = "Bloodmark cannot open $path."
+            return false
+        }
+    }
+    if !is_dir {
+        if !bm.vault.is_note_path(path) {
+            s.status = "Bloodmark opens Markdown notes and folders only: $path"
+            return false
+        }
+        let text: Option<str> = try bm.vault.load_note(path)
+        if text is .None {
+            s.status = "Bloodmark cannot read $path."
+            return false
+        }
+    }
+    let inside = "${s.vault.root}/"
+    if is_dir || !s.has_vault() || !path.starts_with(inside) { return s.switch_vault(path) }
+    s.clear_resizing()
+    s.switcher = .None
+    s.open_dir = .None
+    let rel = path[inside.len()..].clone()
+    s.uncollapse_ancestors(rel, false)
+    s.open(rel)
+}
+
+/// Saves the clean edits, and then replaces the vault. Conflicted notes block the switch.
+priv fn Shell.switch_vault(mut s: Shell, target: str) -> bool needs { std.sys.Fs } {
     if s.note.dirty && s.can_autosave() { let _ = s.autosave_now() }
     s.flush_parked()
     if s.unsaved() > 0 {
