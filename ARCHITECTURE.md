@@ -157,6 +157,7 @@ pub fn load_embed(vault: Vault, from_rel: str, target: str, chain: Vec<str>, max
 pub fn load_note(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
 pub fn save_note(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError }
 pub fn create_note(root: str, rel_path: str, initial_content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadNotePath }
+pub fn create_folder(root: str, rel_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadNotePath }
 pub fn poll_changed(mut state: PollState, paths: Vec<str>) -> Vec<Change> needs { std.sys.Fs }
 pub fn mark_saved(mut state: PollState, path: str) needs { std.sys.Fs }
 pub fn PollState.new() -> PollState
@@ -188,6 +189,7 @@ pub fn display_name(rel: str) -> str
 - `save_note` is atomic: a crash does not leave a partial note. It keeps links and file permissions. It does not look for an external edit.
 - `create_note` makes the missing folders, adds `.md` when the path has no note extension, and returns the relative path. An existing file gives an `IoError` of the kind `Exists`.
 - `create_note` fails with `BadNotePath` for a path that is empty or absolute, that leaves the vault, that a scan hides, or that contains `:`, `\`, or a control character. `reason` is text for the user.
+- `create_folder` makes missing parent folders and applies the same `BadNotePath` and symlink-escape checks as `create_note`. An existing folder or file gives an `IoError` of the kind `Exists`.
 - `poll_changed` reports nothing on the first call for a path. A folder is `Modified` only when an entry in it appears or goes away. Scan the vault again after that.
 - Call `mark_saved` for the note directly after `save_note` or `create_note`. Do not call it for the folder, because that hides a new file of another program.
 
@@ -246,11 +248,19 @@ The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `
 
 ### Files
 
-- **New notes:** `+ New` calls `bm.vault.create_note`. The status line shows the `BadNotePath` reason, and the name field stays open.
-- **Saves:** `write_note` reads the disk first and refuses to replace text that the user did not see. It calls `mark_saved` directly after `save_note`.
+- **New notes and folders:** The sidebar pins bordered, icon-bearing `Note` (`bm.vault.create_note`) and `Folder` (`bm.vault.create_folder`, `Cmd+Shift+N`) action buttons above a horizontal separator and the scrollable tree (with compact toolbar `doc.badge.plus` / `folder.badge.plus` icon buttons appearing whenever the sidebar is collapsed, and clicking them without an open vault opens the Open Folder modal). Folder rows expose a `+` button to create a note directly in that folder. The status line shows the `BadNotePath` reason, and the input field stays open.
+- **Switching folders:** The toolbar folder button (`Cmd+Shift+O`) opens a modal accepting a folder path (`~` supported) or launching the native macOS folder picker (`Desk.pick_folder` via `osascript`). Dirty clean edits flush before switching; unresolved conflicts block switching.
+- **Saves & autosave:** Dirty edits schedule a 700ms debounced autosave (`Cmds.after`) keyed by `edit_seq`. Switching notes, creating a note, switching folders, or closing the window flushes pending clean edits immediately. Manual save uses `Cmd+S` (no Save button in the toolbar). Both autosave and manual `Cmd+S` check `poll_changed` and compare the disk against `note.saved`, pausing autosave on external conflicts without overwriting and calling `mark_saved` directly after `save_note`.
 - **Embeds:** `Prepared` calls `load_embed` with `MAX_EMBED_DEPTH`. It keeps one result for each chain and target, because the same target can be a cycle in one place only. Each result without a note shows a card.
 - **Embed limit:** One page loads a maximum of 64 embedded notes. The others show a card.
-- **Unsaved notes:** A note with unsaved edits stays in memory when another note opens.
+- **Conflicted notes:** A note with an unresolved external conflict stays parked in memory when another note opens.
+
+### Window chrome & zoom
+
+- **Traffic-light clearance:** `main.blood` configures `WindowKind.Standard` with `toolbar: .Unified {}` (native macOS unified titlebar that stashes/restores automatically in fullscreen), and `shell.blood` enforces a native-point left inset of at least `84pt` (`TRAFFIC_LIGHT_INSET`) and toolbar height of at least `48pt` even when UI scale is zoomed down.
+- **Font size & UI scale:** Content font size (`11..=28pt`, default `15pt`) uses `Cmd+=` / `Cmd+-` / `Cmd+0`, and interface scale (`80..=150%`, default `100%`) uses `Opt+Cmd+=` / `Opt+Cmd+-` / `Opt+Cmd+0`, plus clickable status bar controls (`Text` and `UI`).
+- **Resizable split & sidebar dividers:** Both the Editor/Preview divider (ratio `0.2..=0.8`, default `0.5`, minimum pane width `180pt * ui_scale`) and the sidebar divider (`160..=420pt`, default `240pt`, keeping `>= 320pt` for the main pane) provide a `7pt` pointer-captured drag target with hover/drag highlight, `PointerCursor.ResizeEW`, double-click reset to default, and dynamic Mermaid `max_width` recomputation (quantized to `16pt` steps during live drag).
+- **Hover mouse cursors:** `desired_cursor(s, w)` resolves `ui.PointerCursor` across every window surface and applies it in `main.blood` via `Window.set_cursor`: active divider drags lock `.ResizeEW`, active editor drags lock `.Text`, hovered dividers show `.ResizeEW`, the editor text area (not the line-number gutter) and all text fields show `.Text`, enabled interactive controls/links/checkboxes/headers/modal actions show `.Pointer`, and static chrome, gutters, modal backdrops, and disabled controls (zoom `−`/`+` at bounds) return to `.Default`.
 
 ### Command line
 
@@ -259,6 +269,10 @@ The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `
 | `[path]` | A vault folder or one note. The default is `samples` |
 | `--mode edit\|split\|preview` | The first view. The default is `split` |
 | `--theme dark\|light` | The first theme. The default is `dark` |
+| `--font-size <pt>` | Initial font size (`11..=28`, default `15`) |
+| `--ui-scale <pct>` | Initial interface scale (`80..=150`, default `100`) |
+| `--split <pct>` | Initial split ratio percent (`20..=80`, default `50`) |
+| `--sidebar-width <pt>` | Initial sidebar width in base points (`160..=420`, default `240`) |
 | `--headless-render <png>` | Renders to a file without a window. The `ui` host reads this flag |
 | `--frames <n>` | The number of frames for `--headless-render` |
 

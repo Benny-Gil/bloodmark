@@ -385,3 +385,88 @@ test "poll_changed sees an edit in place and the target of a link" {
         assert poll_changed(mut state, paths) == [Change { path: "$root/link.md", kind: .Modified }]
     }
 }
+
+test "scan_vault handles an empty folder and nested empty folders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/empty")?
+        let empty = scan_vault("/empty")?
+        assert empty.root == "/empty" && empty.entries.is_empty()
+        assert quick_switch(empty, "", 10).is_empty()
+
+        std.sys.Fs.make_dir_all("/v/alpha/empty_sub")?
+        std.sys.Fs.make_dir_all("/v/beta")?
+        put("/v/alpha/note.md", "hi")?
+        let vault = scan_vault("/v")?
+        assert rels_of(vault) == ["alpha", "alpha/empty_sub", "alpha/note.md", "beta"]
+        assert vault.entries[1].is_dir && vault.entries[1].depth == 1
+        assert vault.entries[3].is_dir && vault.entries[3].depth == 0
+    }
+}
+
+priv fn refuses_folder(rel: str) -> bool needs { std.sys.Fs } {
+    try { let _ = create_folder("/v", rel)?; false } catch {
+        BadNotePath { .. } => true
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "create_folder creates nested folders and validates paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        assert create_folder("/v", "notes")? == "notes"
+        assert create_folder("/v", "a/b/c")? == "a/b/c"
+        assert rels_of(scan_vault("/v")?) == ["a", "a/b", "a/b/c", "notes"]
+
+        for rel in ["", "  ", "/abs", "../x", "a/../../x", "a/..", "./x", "a//b", "a/", "a/ /b", "a\0b", ".hidden", "a/.git", "node_modules", "a:b", "a\\b", "a\nb", "a\tb"] {
+            assert refuses_folder(rel)
+        }
+
+        put("/v/file.md", "x")?
+        let dup_dir = try { let _ = create_folder("/v", "notes")?; "created" } catch {
+            std.sys.IoError { kind, .. } => if kind is .Exists { "exists" } else { "other" }
+            BadNotePath { .. } => "bad"
+        }
+        let dup_file = try { let _ = create_folder("/v", "file.md")?; "created" } catch {
+            std.sys.IoError { kind, .. } => if kind is .Exists { "exists" } else { "other" }
+            BadNotePath { .. } => "bad"
+        }
+        assert dup_dir == "exists" && dup_file == "exists"
+    }
+}
+
+test "create_folder does not follow a link out of the vault" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-folder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/v")?
+        std.sys.Fs.make_dir_all("$root/out")?
+        std.sys.Fs.symlink("$root/out", "$root/v/link")?
+        let refused = try { let _ = create_folder("$root/v", "link/sub")?; false } catch {
+            BadNotePath { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert refused
+        assert std.sys.Fs.list("$root/out")?.is_empty()
+        assert create_folder("$root/v", "ok/sub")? == "ok/sub"
+    }
+}
+
+test "poll_changed detects additions, edits, and removals inside nested folders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v/sub/deep")?
+        put("/v/sub/deep/a.md", "one")?
+        let state = PollState.new()
+        let paths: Vec<str> = ["/v", "/v/sub", "/v/sub/deep", "/v/sub/deep/a.md"]
+        assert poll_changed(mut state, paths).is_empty()
+
+        put("/v/sub/deep/b.md", "two")?
+        assert poll_changed(mut state, paths) == [Change { path: "/v/sub/deep", kind: .Modified }]
+
+        std.sys.write_text("/v/sub/deep/a.md", "one updated")?
+        assert poll_changed(mut state, paths) == [Change { path: "/v/sub/deep/a.md", kind: .Modified }]
+
+        std.sys.Fs.remove("/v/sub/deep/b.md")?
+        assert poll_changed(mut state, paths) == [Change { path: "/v/sub/deep", kind: .Modified }]
+    }
+}

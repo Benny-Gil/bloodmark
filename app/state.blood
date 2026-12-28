@@ -5,6 +5,9 @@ namespace bm.app
 @derive(Copy, Eq, Show)
 pub enum Mode { Edit, Split, Preview }
 
+@derive(Copy, Eq, Show)
+pub enum SaveBadge { None, Saved, Saving, Unsaved, Conflict, Removed }
+
 @derive(Eq, Show)
 pub enum Msg {
     SetMode(Mode)
@@ -22,7 +25,30 @@ pub enum Msg {
     ToggleFold { rel: str, at: u64, open: bool }
     ToggleProperties
     Edit { event: EditorEvent, grid: Grid }
+    EditorTextHover(bool)
+    EditorRelease { in_text: bool }
+    EditorLeave
+    WindowResize(f32)
+    SplitHover(bool)
+    SplitStart { grab: f32 }
+    SplitMove { ptr_x: f32, panes_x: f32, panes_w: f32 }
+    SplitEnd
+    SplitCancel
+    SplitLeave
+    ResetSplit
+    SidebarHover(bool)
+    SidebarStart { grab: f32 }
+    SidebarMove { ptr_x: f32, win_w: f32 }
+    SidebarEnd
+    SidebarCancel
+    SidebarLeave
+    ResetSidebar
+    FontZoom(i64)
+    FontReset
+    UiScale(i64)
+    UiScaleReset
     Save
+    Autosave(u64)
     Poll
     ReloadDisk
     KeepMine
@@ -33,9 +59,17 @@ pub enum Msg {
     Choose(bool)
     Accept
     StartNew
+    StartNewIn(str)
+    StartNewFolder
+    StartNewFolderIn(str)
     NameNew(str)
     CreateNew
     CancelNew
+    OpenDirDialog
+    CloseDirDialog
+    EditDirPath(str)
+    ConfirmOpenDir
+    BrowseDir
     RequestClose
     CancelClose
     SaveAndQuit
@@ -100,7 +134,40 @@ pub struct Shell {
     pub jump: Option<u64> = .None
     pub jump_tries: u64 = 0
     pub poll: bm.vault.PollState = bm.vault.PollState.new()
+    pub font_size: u64 = DEFAULT_FONT_SIZE
+    pub ui_scale_pct: u64 = DEFAULT_UI_SCALE_PCT
+    pub edit_seq: u64 = 0
+    pub autosave_pending: bool = false
+    pub naming_folder: bool = false
+    pub open_dir: Option<str> = .None
+    pub split_ratio: f32 = DEFAULT_SPLIT_RATIO
+    pub resizing_split: bool = false
+    pub split_hovered: bool = false
+    priv split_grab: f32 = 0.0
+    pub sidebar_w: f32 = DEFAULT_SIDEBAR_W
+    pub resizing_sidebar: bool = false
+    pub sidebar_hovered: bool = false
+    priv sidebar_grab: f32 = 0.0
+    pub editor_text_hovered: bool = false
+    pub viewport_w: f32 = 1280.0
 }
+
+pub const DEFAULT_FONT_SIZE: u64 = 15
+pub const MIN_FONT_SIZE: u64 = 11
+pub const MAX_FONT_SIZE: u64 = 28
+pub const DEFAULT_UI_SCALE_PCT: u64 = 100
+pub const MIN_UI_SCALE_PCT: u64 = 80
+pub const MAX_UI_SCALE_PCT: u64 = 150
+pub const UI_SCALE_STEP_PCT: u64 = 10
+pub const AUTOSAVE_DELAY_MS: i64 = 700
+pub const DEFAULT_SPLIT_RATIO: f32 = 0.5
+pub const MIN_SPLIT_RATIO: f32 = 0.2
+pub const MAX_SPLIT_RATIO: f32 = 0.8
+pub const SPLIT_DIVIDER_W: f32 = 7.0
+pub const DEFAULT_SIDEBAR_W: f32 = 240.0
+pub const MIN_SIDEBAR_W: f32 = 160.0
+pub const MAX_SIDEBAR_W: f32 = 420.0
+pub const SIDEBAR_DIVIDER_W: f32 = 7.0
 
 pub const WELCOME: str = """
 # Welcome to Bloodmark
@@ -117,6 +184,42 @@ You can edit this text, but Bloodmark cannot save it without a folder.
 
 const SWITCH_LIMIT: u64 = 12
 
+pub fn clamp_font_size(size: u64) -> u64 {
+    if size < MIN_FONT_SIZE { MIN_FONT_SIZE } else if size > MAX_FONT_SIZE { MAX_FONT_SIZE } else { size }
+}
+
+pub fn clamp_ui_scale(pct: u64) -> u64 {
+    if pct < MIN_UI_SCALE_PCT { MIN_UI_SCALE_PCT } else if pct > MAX_UI_SCALE_PCT { MAX_UI_SCALE_PCT } else { pct }
+}
+
+pub fn clamp_sidebar_base(w: f32) -> f32 {
+    if w < MIN_SIDEBAR_W { MIN_SIDEBAR_W } else if w > MAX_SIDEBAR_W { MAX_SIDEBAR_W } else { w }
+}
+
+pub fn clamp_split_ratio(ratio: f32, main_w: f32, ui_scale: f32) -> f32 {
+    let r = if ratio < MIN_SPLIT_RATIO { MIN_SPLIT_RATIO } else if ratio > MAX_SPLIT_RATIO { MAX_SPLIT_RATIO } else { ratio }
+    if main_w <= SPLIT_DIVIDER_W + 2.0 { return DEFAULT_SPLIT_RATIO }
+    let usable = main_w - SPLIT_DIVIDER_W
+    let base_min = 180.0 * ui_scale
+    let min_pane = if base_min * 2.0 > usable { usable / 2.0 } else { base_min }
+    let min_r = if min_pane / usable > MIN_SPLIT_RATIO { min_pane / usable } else { MIN_SPLIT_RATIO }
+    let max_r = if 1.0 - min_pane / usable < MAX_SPLIT_RATIO { 1.0 - min_pane / usable } else { MAX_SPLIT_RATIO }
+    if min_r >= max_r { return DEFAULT_SPLIT_RATIO }
+    if r < min_r { min_r } else if r > max_r { max_r } else { r }
+}
+
+pub fn split_widths(s: Shell, main_w: f32) -> (f32, f32) {
+    let usable = if main_w > SPLIT_DIVIDER_W { main_w - SPLIT_DIVIDER_W } else { 2.0 }
+    let r = clamp_split_ratio(s.split_ratio, main_w, s.ui_scale())
+    let ed_w = usable * r
+    (ed_w, usable - ed_w)
+}
+
+priv fn clamp_u64_delta(cur: u64, delta: i64, lo: u64, hi: u64) -> u64 {
+    let raw = cur.to_i64() + delta
+    if raw < lo.to_i64() { lo } else if raw > hi.to_i64() { hi } else { raw.to_u64() }
+}
+
 pub fn Note.new(rel: str, text: str) -> Note {
     Note { rel: rel.clone(), editor: Editor.new(text), saved: text.clone() }
 }
@@ -130,7 +233,67 @@ pub fn Shell.new(move vault: bm.vault.Vault, move note: Note) -> Shell needs { s
     s
 }
 
+pub fn Shell.ui_scale(s: Shell) -> f32 { s.ui_scale_pct.to_f32() / 100.0 }
+pub fn Shell.font_scale(s: Shell) -> f32 { s.font_size.to_f32() / DEFAULT_FONT_SIZE.to_f32() }
+pub fn Shell.text_scale(s: Shell) -> f32 { s.font_scale() * s.ui_scale() }
+pub fn Shell.editor_mono_pt(s: Shell) -> f32 { MONO_PT * s.text_scale() }
+pub fn Shell.editor_line_h(s: Shell) -> f32 { LINE_H * s.text_scale() }
+pub fn Shell.editor_gutter_w(s: Shell) -> f32 { GUTTER_W * s.text_scale() }
+pub fn Shell.editor_text_top(s: Shell) -> f32 { TEXT_TOP * s.ui_scale() }
+pub fn Shell.wants_resize_cursor(s: Shell) -> bool {
+    s.resizing_split || s.resizing_sidebar || s.split_hovered || s.sidebar_hovered
+}
+
+pub fn Shell.diagram_width(s: Shell) -> f32 {
+    let us = s.ui_scale()
+    let cap = DIAGRAM_WIDTH * us
+    if s.mode is .Edit { return cap }
+    let side = if s.sidebar { sidebar_width(s, s.viewport_w) + SIDEBAR_DIVIDER_W } else { 0.0 }
+    let main_w = if s.viewport_w > side { s.viewport_w - side } else { 320.0 }
+    let pr_w = if s.mode is .Split {
+        let (_, right) = split_widths(s, main_w)
+        right
+    } else {
+        main_w
+    }
+    let avail = pr_w - 80.0 * us
+    let min_w: f32 = 180.0
+    let clamped = if avail < min_w { min_w } else if avail > cap { cap } else { avail }
+    let step: f32 = 16.0
+    let q = ((clamped / step) + 0.5).to_u64().to_f32() * step
+    if q > cap { cap } else if q < min_w { min_w } else { q }
+}
+
+priv fn Shell.clear_resizing(mut s: Shell) {
+    s.resizing_split = false
+    s.split_hovered = false
+    s.resizing_sidebar = false
+    s.sidebar_hovered = false
+    s.editor_text_hovered = false
+}
+
 pub fn Shell.has_vault(s: Shell) -> bool { !s.vault.root.is_empty() }
+pub fn Shell.can_autosave(s: Shell) -> bool { s.has_vault() && !s.note.rel.is_empty() && s.note.disk is .Same }
+pub fn Shell.has_modal(s: Shell) -> bool {
+    s.switcher is .Some(_) || s.open_dir is .Some(_) || s.closing
+}
+
+pub fn Shell.save_badge(s: Shell) -> SaveBadge {
+    if !s.has_vault() || s.note.rel.is_empty() { return .None }
+    match s.note.disk {
+        .Changed(_) => .Conflict
+        .Removed => .Removed
+        .Same => if !s.note.dirty { .Saved } else if s.autosave_pending { .Saving } else { .Unsaved }
+    }
+}
+
+pub fn Shell.prime_poll_dirs(mut s: Shell) needs { std.sys.Fs } {
+    if !s.has_vault() { return }
+    s.poll.accept(s.vault.root)
+    for e in s.vault.entries {
+        if e.is_dir { s.poll.accept(s.path_of(e.rel)) }
+    }
+}
 
 pub fn Shell.unsaved(s: Shell) -> u64 { s.parked.len() + (if s.note.dirty && s.has_vault() { 1 } else { 0 }) }
 
@@ -152,21 +315,31 @@ pub fn Shell.show_doc(mut s: Shell, move doc: bm.doc.Doc) needs { std.sys.Fs } {
     s.prepare()
 }
 
-pub fn Shell.prepare(mut s: Shell) needs { std.sys.Fs } { s.ready.gather(s.doc, s.vault, s.note.rel, s.dark) }
+pub fn Shell.prepare(mut s: Shell) needs { std.sys.Fs } { s.ready.gather(s.doc, s.vault, s.note.rel, s.dark, s.diagram_width()) }
 
 pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Desk } {
     match move msg {
         .SetMode(mode) => {
+            s.clear_resizing()
             s.mode = mode
+            s.prepare()
             s.focus_editor(mut cmds)
         }
         .FocusEditor => s.focus_editor(mut cmds)
-        .CycleMode => s.mode = match s.mode { .Edit => .Split, .Split => .Preview, .Preview => .Edit }
+        .CycleMode => {
+            s.clear_resizing()
+            s.mode = match s.mode { .Edit => .Split, .Split => .Preview, .Preview => .Edit }
+            s.prepare()
+        }
         .ToggleTheme => {
             s.dark = !s.dark
             s.prepare()
         }
-        .ToggleSidebar => s.sidebar = !s.sidebar
+        .ToggleSidebar => {
+            s.clear_resizing()
+            s.sidebar = !s.sidebar
+            s.prepare()
+        }
         .ToggleFolder(rel) => {
             if s.closed_folders.contains(rel) { s.closed_folders.retain { x => x != rel } } else { s.closed_folders.push(rel) }
         }
@@ -180,16 +353,118 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .OpenUrl(url) => {
             if !Desk.open_url(url) { s.status = "Bloodmark opens web and mail links only: $url" }
         }
-        .ToggleTask(at) => s.toggle_task(at)
+        .ToggleTask(at) => s.toggle_task(at, mut cmds)
         .ToggleFold { rel, at, open } => {
             s.folds.retain { f => f.at != at || f.rel != rel }
             s.folds.push(Fold { rel, at, open })
         }
         .ToggleProperties => s.properties_open = !s.properties_open
-        .Edit { event, grid } => s.edit(event, grid)
+        .Edit { event, grid } => s.edit(event, grid, mut cmds)
+        .EditorTextHover(on) => s.editor_text_hovered = on
+        .EditorRelease { in_text } => {
+            s.note.editor.dragging = false
+            s.editor_text_hovered = in_text
+        }
+        .EditorLeave => {
+            s.note.editor.dragging = false
+            s.editor_text_hovered = false
+        }
+        .WindowResize(w) => {
+            if w > 0.0 && (w - s.viewport_w > 1.0 || s.viewport_w - w > 1.0) {
+                s.viewport_w = w
+                s.prepare()
+            }
+        }
+        .SplitHover(on) => s.split_hovered = on
+        .SplitStart { grab } => {
+            s.resizing_split = true
+            s.split_hovered = true
+            s.split_grab = grab
+            s.resizing_sidebar = false
+            s.note.editor.dragging = false
+        }
+        .SplitMove { ptr_x, panes_x, panes_w } => {
+            if !s.resizing_split { return }
+            if panes_x + panes_w > 0.0 { s.viewport_w = panes_x + panes_w }
+            let usable = if panes_w > SPLIT_DIVIDER_W { panes_w - SPLIT_DIVIDER_W } else { return }
+            let target_ed = (ptr_x - s.split_grab) - panes_x
+            let next = clamp_split_ratio(target_ed / usable, panes_w, s.ui_scale())
+            let old_dw = s.diagram_width()
+            s.split_ratio = next
+            if s.diagram_width() != old_dw { s.prepare() }
+        }
+        .SplitEnd => {
+            s.resizing_split = false
+            s.split_hovered = false
+            s.prepare()
+            s.focus_editor(mut cmds)
+        }
+        .SplitCancel => {
+            s.resizing_split = false
+            s.split_hovered = false
+        }
+        .SplitLeave => {
+            s.split_hovered = false
+            s.resizing_split = false
+        }
+        .ResetSplit => {
+            s.resizing_split = false
+            s.split_ratio = DEFAULT_SPLIT_RATIO
+            s.prepare()
+            s.focus_editor(mut cmds)
+        }
+        .SidebarHover(on) => s.sidebar_hovered = on
+        .SidebarStart { grab } => {
+            s.resizing_sidebar = true
+            s.sidebar_hovered = true
+            s.sidebar_grab = grab
+            s.resizing_split = false
+            s.note.editor.dragging = false
+        }
+        .SidebarMove { ptr_x, win_w } => {
+            if !s.resizing_sidebar { return }
+            if win_w > 0.0 { s.viewport_w = win_w }
+            let us = s.ui_scale()
+            let max_room = if win_w > 320.0 + SIDEBAR_DIVIDER_W { win_w - 320.0 - SIDEBAR_DIVIDER_W } else { MIN_SIDEBAR_W * us }
+            let target_px = ptr_x - s.sidebar_grab
+            let capped_px = if target_px > max_room { max_room } else { target_px }
+            let next_base = clamp_sidebar_base(if us > 0.0 { capped_px / us } else { capped_px })
+            let old_dw = s.diagram_width()
+            s.sidebar_w = next_base
+            if s.diagram_width() != old_dw { s.prepare() }
+        }
+        .SidebarEnd => {
+            s.resizing_sidebar = false
+            s.sidebar_hovered = false
+            s.prepare()
+            s.focus_editor(mut cmds)
+        }
+        .SidebarCancel => {
+            s.resizing_sidebar = false
+            s.sidebar_hovered = false
+        }
+        .SidebarLeave => {
+            s.sidebar_hovered = false
+            s.resizing_sidebar = false
+        }
+        .ResetSidebar => {
+            s.resizing_sidebar = false
+            s.sidebar_w = DEFAULT_SIDEBAR_W
+            s.prepare()
+            s.focus_editor(mut cmds)
+        }
+        .FontZoom(delta) => s.apply_font_size(clamp_u64_delta(s.font_size, delta, MIN_FONT_SIZE, MAX_FONT_SIZE))
+        .FontReset => s.apply_font_size(DEFAULT_FONT_SIZE)
+        .UiScale(delta) => s.apply_ui_scale(clamp_u64_delta(s.ui_scale_pct, delta, MIN_UI_SCALE_PCT, MAX_UI_SCALE_PCT))
+        .UiScaleReset => s.apply_ui_scale(DEFAULT_UI_SCALE_PCT)
         .Save => {
+            s.edit_seq += 1
+            s.autosave_pending = false
             s.save()
             s.focus_editor(mut cmds)
+        }
+        .Autosave(seq) => {
+            if seq == s.edit_seq { let _ = s.autosave_now() }
         }
         .Poll => s.poll_disk()
         .ReloadDisk => {
@@ -198,7 +473,9 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 let edits = s.note.editor.replace_text(fresh)
                 s.note.saved = fresh
                 s.note.disk = .Same
-                s.edited(edits)
+                s.edit_seq += 1
+                s.autosave_pending = false
+                s.edited(edits, mut cmds)
                 s.status = "Reloaded from the disk. Undo brings your text back."
             }
             s.focus_editor(mut cmds)
@@ -208,10 +485,12 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 s.note.saved = text.clone()
                 s.note.disk = .Same
                 s.note.check()
+                s.schedule_autosave(mut cmds)
             }
             s.focus_editor(mut cmds)
         }
         .OpenSwitcher => {
+            s.clear_resizing()
             s.switcher = .Some(Switcher { hits: bm.vault.quick_switch(s.vault, "", SWITCH_LIMIT) })
             cmds.focus(switcher_field_id())
         }
@@ -233,14 +512,15 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .Accept => {
             if s.switcher is .Some(w) && w.at < w.hits.len() { cmds.send(.Open(w.hits[w.at].rel.clone())) }
         }
-        .StartNew => {
-            if s.has_vault() {
-                s.naming = .Some("")
-                s.sidebar = true
-                cmds.focus(new_field_id())
-            } else {
-                s.status = "Open a folder to create notes."
-            }
+        .StartNew => s.begin_new("", false, mut cmds)
+        .StartNewIn(folder) => {
+            s.uncollapse_ancestors(folder, true)
+            s.begin_new("$folder/", false, mut cmds)
+        }
+        .StartNewFolder => s.begin_new("", true, mut cmds)
+        .StartNewFolderIn(folder) => {
+            s.uncollapse_ancestors(folder, true)
+            s.begin_new("$folder/", true, mut cmds)
         }
         .NameNew(name) => s.naming = .Some(name)
         .CreateNew => {
@@ -249,8 +529,35 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 if s.create(typed) { s.focus_editor(mut cmds) }
             }
         }
-        .CancelNew => s.naming = .None
+        .CancelNew => {
+            s.naming = .None
+            s.naming_folder = false
+        }
+        .OpenDirDialog => {
+            s.clear_resizing()
+            s.open_dir = .Some(s.vault.root.clone())
+            cmds.focus(open_dir_field_id())
+        }
+        .CloseDirDialog => {
+            s.open_dir = .None
+            s.focus_editor(mut cmds)
+        }
+        .EditDirPath(path) => s.open_dir = .Some(path)
+        .ConfirmOpenDir => {
+            if s.open_dir is .Some(path) {
+                let typed = path.clone()
+                if s.open_vault(typed) { s.focus_editor(mut cmds) }
+            }
+        }
+        .BrowseDir => {
+            if Desk.pick_folder() is .Some(picked) {
+                if s.open_vault(picked) { s.focus_editor(mut cmds) }
+            }
+        }
         .RequestClose => {
+            s.clear_resizing()
+            if s.note.dirty && s.can_autosave() { let _ = s.autosave_now() }
+            s.flush_parked()
             if s.unsaved() == 0 { cmds.quit() } else { s.closing = true }
         }
         .CancelClose => s.closing = false
@@ -260,6 +567,51 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         .DiscardAndQuit => cmds.quit()
     }
+}
+
+priv fn Shell.begin_new(mut s: Shell, seed: str, is_folder: bool, mut cmds: ui.Cmds<Msg>) {
+    if s.has_vault() {
+        s.naming_folder = is_folder
+        s.naming = .Some(seed.clone())
+        s.sidebar = true
+        cmds.focus(new_field_id())
+    } else {
+        s.status = if is_folder { "Open a folder to create folders." } else { "Open a folder to create notes." }
+        s.clear_resizing()
+        s.open_dir = .Some("")
+        cmds.focus(open_dir_field_id())
+    }
+}
+
+priv fn Shell.uncollapse_ancestors(mut s: Shell, rel: str, include_self: bool) {
+    let parts = rel.split("/")
+    let limit = if include_self { parts.len() } else if parts.len() > 1 { parts.len() - 1 } else { 0 }
+    let cur = ""
+    for i in 0..limit {
+        if i > 0 { cur.push("/") }
+        cur.push(parts[i])
+        let target = cur.clone()
+        s.closed_folders.retain { x => x != target }
+    }
+}
+
+priv fn Shell.apply_font_size(mut s: Shell, next: u64) {
+    let clamped = clamp_font_size(next)
+    if clamped == s.font_size { return }
+    let old_lh = s.editor_line_h()
+    s.font_size = clamped
+    let new_lh = s.editor_line_h()
+    if old_lh > 0.0 { s.note.editor.scroll = s.note.editor.scroll * new_lh / old_lh }
+}
+
+priv fn Shell.apply_ui_scale(mut s: Shell, next: u64) needs { std.sys.Fs } {
+    let clamped = clamp_ui_scale(next)
+    if clamped == s.ui_scale_pct { return }
+    let old_lh = s.editor_line_h()
+    s.ui_scale_pct = clamped
+    let new_lh = s.editor_line_h()
+    if old_lh > 0.0 { s.note.editor.scroll = s.note.editor.scroll * new_lh / old_lh }
+    s.prepare()
 }
 
 /// A click on a control takes the focus. Give it back, so that typing continues.
@@ -289,8 +641,18 @@ pub fn count_text(text: str) -> (u64, u64) {
     (words, chars)
 }
 
+priv fn Shell.schedule_autosave(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    s.edit_seq += 1
+    if s.note.dirty && s.can_autosave() {
+        s.autosave_pending = true
+        cmds.after(std.time.millis(AUTOSAVE_DELAY_MS), .Autosave(s.edit_seq))
+    } else {
+        s.autosave_pending = false
+    }
+}
+
 /// Updates everything that depends on the text after an edit.
-priv fn Shell.edited(mut s: Shell, edits: Vec<ui.doc.EditDelta>) needs { std.sys.Fs } {
+priv fn Shell.edited(mut s: Shell, edits: Vec<ui.doc.EditDelta>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     if edits.is_empty() {
         s.note.check()
         return
@@ -303,9 +665,11 @@ priv fn Shell.edited(mut s: Shell, edits: Vec<ui.doc.EditDelta>) needs { std.sys
     s.status = ""
     s.note.check()
     s.reparse()
+    s.schedule_autosave(mut cmds)
 }
 
-priv fn Shell.edit(mut s: Shell, event: EditorEvent, grid: Grid) needs { std.sys.Fs, Desk } {
+priv fn Shell.edit(mut s: Shell, event: EditorEvent, grid: Grid, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Desk } {
+    if event is .Press { x, .. } { s.editor_text_hovered = x >= grid.gutter_w }
     if event is .Key { key, mods } {
         let chord = ui.edit_key(key, mods)
         if chord is .Copy | .Cut {
@@ -314,36 +678,40 @@ priv fn Shell.edit(mut s: Shell, event: EditorEvent, grid: Grid) needs { std.sys
             if text.is_empty() || !Desk.write_clipboard(text) || chord is .Copy { return }
             let edits = s.note.editor.insert("", false)
             s.note.editor.reveal(grid)
-            s.edited(edits)
+            s.edited(edits, mut cmds)
             return
         }
         if chord is .Paste {
             let .Some(text) = Desk.read_clipboard() else { return }
             let edits = s.note.editor.insert(text, false)
             s.note.editor.reveal(grid)
-            s.edited(edits)
+            s.edited(edits, mut cmds)
             return
         }
     }
     let edits = s.note.editor.handle(event, grid)
-    if !edits.is_empty() { s.edited(edits) }
+    if !edits.is_empty() { s.edited(edits, mut cmds) }
 }
 
-priv fn Shell.toggle_task(mut s: Shell, at: u64) needs { std.sys.Fs } {
+priv fn Shell.toggle_task(mut s: Shell, at: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     let .Some(next) = bm.doc.toggle_task(s.note.editor.text(), at) else { return }
     let edits = s.note.editor.replace_text(next)
-    s.edited(edits)
+    s.edited(edits, mut cmds)
 }
 
 priv fn Shell.path_of(s: Shell, rel: str) -> str { std.path.join(s.vault.root, rel) }
 
-/// Shows a note. Unsaved edits of the old note stay in memory.
+/// Shows a note. Clean edits flush first; conflicted edits stay in memory.
 pub fn Shell.open(mut s: Shell, rel: str) -> bool needs { std.sys.Fs } {
     if rel == s.note.rel { return true }
     if !bm.vault.is_note_path(rel) {
         s.status = "Bloodmark opens Markdown notes only: $rel"
         return false
     }
+    s.note.editor.dragging = false
+    if s.note.dirty && s.can_autosave() { let _ = s.autosave_now() }
+    s.edit_seq += 1
+    s.autosave_pending = false
     let next: Option<Note> = .None
     if s.parked.find_index({ n => n.rel == rel }) is .Some(ix) {
         next = (try s.parked.swap_remove(ix)).ok()
@@ -357,6 +725,7 @@ pub fn Shell.open(mut s: Shell, rel: str) -> bool needs { std.sys.Fs } {
     }
     match move next {
         .Some(note) => {
+            note.editor.dragging = false
             let old = std.mem.replace(mut s.note, move note)
             if old.dirty && !old.rel.is_empty() { s.parked.push(move old) }
             s.status = ""
@@ -384,7 +753,7 @@ priv fn Shell.follow(mut s: Shell, from: str, target: str, heading: Option<str>)
             if t.slug == h || t.text.trim().lower() == h.trim().lower() {
                 let at = t.span.start
                 s.note.editor.select(at, at)
-                s.note.editor.scroll = s.note.editor.row_of(at).to_f32() * LINE_H
+                s.note.editor.scroll = s.note.editor.row_of(at).to_f32() * s.editor_line_h()
                 s.jump = s.doc.blocks.find_index { b => b.span.start == at }
                 return
             }
@@ -407,15 +776,26 @@ priv fn Shell.sync_note(mut s: Shell) -> bool needs { std.sys.Fs } {
         } else if text != s.note.saved {
             if s.note.dirty {
                 s.note.disk = .Changed(text.clone())
+                s.autosave_pending = false
             } else {
                 let edits = s.note.editor.replace_text(text)
                 s.note.saved = text.clone()
-                s.edited(edits)
+                if !edits.is_empty() {
+                    for d in edits {
+                        for f in mut s.folds {
+                            if f.rel == s.note.rel { f.at = ui.doc.map_offset(f.at, d) }
+                        }
+                    }
+                    s.status = ""
+                    s.note.check()
+                    s.reparse()
+                }
                 changed = true
             }
         }
     } else if !(std.sys.Fs.exists(path) ?? true) {
         s.note.disk = .Removed
+        s.autosave_pending = false
         s.status = "Another program removed ${s.note.rel}. Save it to keep it."
     }
     s.note.check()
@@ -429,15 +809,16 @@ priv fn Shell.poll_disk(mut s: Shell) needs { std.sys.Fs } {
         if e.is_dir { paths.push(s.path_of(e.rel)) }
     }
     let folders = paths.len()
-    if !s.note.rel.is_empty() { paths.push(s.path_of(s.note.rel)) }
+    let has_note = !s.note.rel.is_empty()
+    if has_note { paths.push(s.path_of(s.note.rel)) }
     for rel in s.ready.notes.keys_view() { paths.push(s.path_of(rel)) }
     let changes = bm.vault.poll_changed(mut s.poll, paths)
     if changes.is_empty() { return }
-    let own = s.path_of(s.note.rel)
+    let own = if has_note { s.path_of(s.note.rel) } else { "" }
     let rescan = false
     let again = false
     for c in changes {
-        if c.path == own {
+        if has_note && c.path == own {
             let _ = s.sync_note()
         } else if paths.find_index({ x => x == c.path }) is .Some(ix) && ix < folders {
             rescan = true
@@ -455,9 +836,55 @@ priv fn Shell.poll_disk(mut s: Shell) needs { std.sys.Fs } {
 priv fn Shell.rescan(mut s: Shell) needs { std.sys.Fs } {
     let fresh = try bm.vault.scan_vault(s.vault.root)
     match move fresh {
-        .Ok(vault) => s.vault = move vault
+        .Ok(vault) => {
+            s.vault = move vault
+            s.prime_poll_dirs()
+        }
         .Err(_) => s.status = "Bloodmark cannot read the folder ${s.vault.root}."
     }
+}
+
+priv fn Shell.autosave_now(mut s: Shell) -> bool needs { std.sys.Fs } {
+    s.autosave_pending = false
+    if !s.note.dirty || !s.can_autosave() { return !s.note.dirty }
+    let path = s.path_of(s.note.rel)
+    let changes = bm.vault.poll_changed(mut s.poll, [path.clone()])
+    for c in changes {
+        if c.path == path && c.kind is .Removed {
+            s.note.disk = .Removed
+            s.note.check()
+            s.status = "Another program removed ${s.note.rel}. Autosave paused; save manually to keep it."
+            return false
+        }
+        if c.path == path && c.kind is .Modified {
+            let _ = s.sync_note()
+            if !(s.note.disk is .Same) {
+                s.status = "External change detected. Autosave paused."
+                return false
+            }
+        }
+    }
+    if !s.note.dirty { return true }
+    if write_note(path, mut s.note, mut s.poll) {
+        true
+    } else if s.note.disk is .Changed(_) {
+        s.status = "External change detected. Autosave paused."
+        false
+    } else {
+        s.status = "Autosave failed for ${s.note.rel}."
+        false
+    }
+}
+
+priv fn Shell.flush_parked(mut s: Shell) needs { std.sys.Fs } {
+    let kept: Vec<Note> = []
+    let parked = std.mem.take(mut s.parked)
+    for note in move parked {
+        let path = s.path_of(note.rel)
+        if note.disk is .Same && write_note(path, mut note, mut s.poll) { continue }
+        kept.push(move note)
+    }
+    s.parked = move kept
 }
 
 priv fn Shell.save(mut s: Shell) needs { std.sys.Fs } {
@@ -515,9 +942,31 @@ priv fn write_note(path: str, mut note: Note, mut poll: bm.vault.PollState) -> b
     true
 }
 
-/// Creates a note from the text of the new note field. `bm.vault` checks the path.
+/// Creates a folder or note from the text of the sidebar input field.
 priv fn Shell.create(mut s: Shell, typed: str) -> bool needs { std.sys.Fs } {
     let name = typed.trim()
+    if s.naming_folder {
+        let made = try {
+            Option.Some(bm.vault.create_folder(s.vault.root, name)?)
+        } catch {
+            bm.vault.BadNotePath { reason, .. } => {
+                s.status = "Bloodmark cannot use this folder name: $reason."
+                .None
+            }
+            std.sys.IoError { kind, .. } => {
+                s.status = if kind is .Exists { "The folder $name exists already." } else { "Bloodmark cannot create folder $name." }
+                .None
+            }
+        }
+        let .Some(rel) = made else { return false }
+        s.uncollapse_ancestors(rel, true)
+        s.naming = .None
+        s.naming_folder = false
+        s.rescan()
+        s.status = "Created folder $rel."
+        return true
+    }
+    if s.note.dirty && s.can_autosave() { let _ = s.autosave_now() }
     let made = try {
         Option.Some(bm.vault.create_note(s.vault.root, name, "# ${bm.vault.display_name(name)}\n\n")?)
     } catch {
@@ -532,10 +981,74 @@ priv fn Shell.create(mut s: Shell, typed: str) -> bool needs { std.sys.Fs } {
     }
     let .Some(rel) = made else { return false }
     bm.vault.mark_saved(mut s.poll, s.path_of(rel))
+    s.uncollapse_ancestors(rel, false)
     s.naming = .None
+    s.naming_folder = false
     s.rescan()
     let opened = s.open(rel)
     let end = s.note.editor.text().len()
     s.note.editor.select(end, end)
     opened
+}
+
+priv fn expand_home(raw: str, home: Option<str>) -> str {
+    let clean = raw.trim()
+    if home is .Some(h) {
+        if clean == "~" { return h.clone() }
+        if clean.starts_with("~/") {
+            let rest = clean[2..].clone()
+            return std.path.join(h, rest)
+        }
+    }
+    clean
+}
+
+priv fn Shell.open_vault(mut s: Shell, raw: str) -> bool needs { std.sys.Fs, Desk } {
+    let target = trim_trailing_slash(expand_home(raw, Desk.home_dir()))
+    if target.is_empty() {
+        s.status = "Enter a folder path to open."
+        return false
+    }
+    if s.note.dirty && s.can_autosave() { let _ = s.autosave_now() }
+    s.flush_parked()
+    if s.unsaved() > 0 {
+        s.status = "Resolve conflicted or unsaved notes before switching folders."
+        return false
+    }
+    let (root, single_rel) = open_target(target)
+    let scanned = try bm.vault.scan_vault(root)
+    match move scanned {
+        .Err(_) => {
+            s.status = "Bloodmark cannot open $target."
+            false
+        }
+        .Ok(vault) => {
+            s.clear_resizing()
+            let first = if single_rel is .Some(r) { Option.Some(r) } else { first_note(vault) }
+            s.vault = move vault
+            s.parked = []
+            s.folds = []
+            s.closed_folders = []
+            s.naming = .None
+            s.naming_folder = false
+            s.open_dir = .None
+            s.switcher = .None
+            s.jump = .None
+            s.jump_tries = 0
+            s.poll = bm.vault.PollState.new()
+            s.ready = Prepared {}
+            s.edit_seq += 1
+            s.autosave_pending = false
+            s.note = Note.new("", "")
+            s.status = ""
+            if first is .Some(rel) {
+                let _ = s.open(rel)
+            } else {
+                s.status = "This folder has no notes yet. Use + Note or + Folder to create one."
+                s.reparse()
+            }
+            s.prime_poll_dirs()
+            true
+        }
+    }
 }

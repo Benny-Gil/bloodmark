@@ -5,7 +5,7 @@ namespace bm.app
 priv const MOST: u64 = 400
 priv const MOST_EMBEDS: u64 = 64
 /// The preview scales a diagram down when the pane is narrower.
-priv const DIAGRAM_WIDTH: f32 = 720.0
+pub const DIAGRAM_WIDTH: f32 = 720.0
 
 /// `bm.vault.EmbedLoad` without the text. `Prepared.notes` holds the parsed note.
 pub enum EmbedSpot {
@@ -31,6 +31,7 @@ pub struct Prepared {
     pub notes: Map<str, Option<bm.doc.Doc>> = Map.new()
     priv shown: u64 = 0
     priv dark: bool = true
+    priv diagram_w: f32 = DIAGRAM_WIDTH
     priv rel: str = ""
 }
 
@@ -48,13 +49,19 @@ pub fn Prepared.forget_notes(mut p: Prepared) {
     p.shown = 0
 }
 
-pub fn Prepared.gather(mut p: Prepared, doc: bm.doc.Doc, vault: bm.vault.Vault, rel: str, dark: bool) needs { std.sys.Fs } {
-    if p.dark != dark || p.mermaid.len() + p.code.len() + p.math.len() > MOST {
+pub fn Prepared.gather(mut p: Prepared, doc: bm.doc.Doc, vault: bm.vault.Vault, rel: str, dark: bool, diagram_w: f32 = DIAGRAM_WIDTH) needs { std.sys.Fs } {
+    let reset_all = p.dark != dark || p.mermaid.len() + p.code.len() + p.math.len() > MOST
+    if reset_all {
         p.mermaid = Map.new()
         p.code = Map.new()
         p.math = Map.new()
         p.dark = dark
+        p.diagram_w = diagram_w
         // Only a new load of the embedded notes prepares their blocks again.
+        p.forget_notes()
+    } else if p.diagram_w != diagram_w {
+        p.mermaid = Map.new()
+        p.diagram_w = diagram_w
         p.forget_notes()
     }
     if p.rel != rel || p.links.len() > MOST || p.embeds.len() > MOST {
@@ -95,7 +102,7 @@ priv fn gather_blocks(mut p: Prepared, blocks: Vec<bm.doc.Block>, vault: bm.vaul
             }
             .MermaidBlock(src) => {
                 if !p.mermaid.contains(src) {
-                    let scene = bm.diagram.layout_mermaid(src, p.theme(), DIAGRAM_WIDTH)
+                    let scene = bm.diagram.layout_mermaid(src, p.theme(), p.diagram_w)
                     p.mermaid.insert(src.clone(), move scene)
                 }
             }

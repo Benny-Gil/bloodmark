@@ -4,40 +4,23 @@ Examples: feat(doc): ..., fix(vault): ..., docs: ...
 Tone: direct, plain words, concrete numbers, explicit limits, zero marketing fluff.
 -->
 
-## ELI5
-
-<!-- 2–4 plain-English sentences explaining what used to happen and what happens now. -->
-
 ## Summary
 
-<!-- One-sentence overview. Add `Closes #<issue>` when applicable. -->
+<!-- One plain-English sentence explaining what this PR changes. -->
 
 | Old behaviour | New behaviour |
 |---|---|
 |  |  |
 
-- **Key choice or invariant.** Plain explanation of why, security/sandbox boundaries, and limits.
+- **Key choice or invariant.** Plain explanation of why, boundaries, and explicit limits.
 
-| Before | After |
+<!-- Optional: compact settings/flags or before/after screenshots table when relevant. -->
+
+| Area | Lines added |
 |---|---|
-|  |  |
+| Production code | 0 |
+| Docs / scripts / config | 0 |
+| Tests — 0 cases across 0 files | 0 |
+| **Total** | **0** |
 
-| Area | Lines added | Lines removed |
-|---|---|---|
-| Production code | 0 | 0 |
-| Docs / scripts / config | 0 | 0 |
-| Production + docs subtotal | 0 | 0 |
-| Tests (`*_tests.blood`, +0 new test cases) | 0 | 0 |
-| Total | 0 | 0 |
-
-## Tests
-
-- Verification gate (`blood check && blood lint && blood test && blood build bm.app.main`):
-  - `blood check`:
-  - `blood lint`:
-  - `blood test`:
-  - `blood build bm.app.main`:
-- UI changes (headless PNG render / screenshots, if applicable):
-- Hygiene check (no secrets, no local machine paths, no build artifacts or temp PNGs):
-
-**Not proven yet:** <!-- Name anything only verifiable interactively after merge or install. -->
+<!-- Closing note: issue refs (`Closes #...`), exact verification counts (`blood check`, `blood lint`, `blood test`, `blood build bm.app.main`, headless PNG renders / hygiene), and anything not proven live yet. -->

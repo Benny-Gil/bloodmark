@@ -5,10 +5,12 @@ pub service Desk {
     fn read_clipboard() -> Option<str>
     fn write_clipboard(text: str) -> bool
     fn open_url(url: str) -> bool
+    fn pick_folder() -> Option<str>
+    fn home_dir() -> Option<str>
 }
 
 /// `host` is the handle of the open window.
-pub layer Desk.Live(host: u64): Desk needs { ui.WindowHost, std.sys.Process } {
+pub layer Desk.Live(host: u64): Desk needs { ui.WindowHost, std.sys.Process, std.sys.Env } {
     fn read_clipboard() -> Option<str> { ui.engine.host_clipboard_read(host) }
 
     fn write_clipboard(text: str) -> bool { ui.engine.host_clipboard_write(host, text) }
@@ -20,6 +22,25 @@ pub layer Desk.Live(host: u64): Desk needs { ui.WindowHost, std.sys.Process } {
         cmd.args.push(url.clone())
         (try std.sys.Process.run_status(cmd)).is_ok()
     }
+
+    fn pick_folder() -> Option<str> {
+        let cmd = std.sys.command("/usr/bin/osascript")
+        cmd.args.push("-e")
+        cmd.args.push("POSIX path of (choose folder with prompt \"Open Folder in Bloodmark\")")
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(out) => {
+                if out.status is .Code { code } && code == 0 {
+                    let picked = out.stdout.trim()
+                    if !picked.is_empty() { .Some(picked) } else { .None }
+                } else {
+                    .None
+                }
+            }
+            .Err(_) => .None
+        }
+    }
+
+    fn home_dir() -> Option<str> { std.sys.Env.var("HOME") }
 }
 
 pub fn is_web_url(url: str) -> bool {
