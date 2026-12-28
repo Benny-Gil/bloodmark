@@ -13,6 +13,13 @@ pub enum MermaidRender {
     Failed { message: str, line: u32, col: u32 }
 }
 
+/// A Mermaid diagram serialized as a bare static `<svg>` fragment, or the reason it failed.
+pub enum MermaidSvg {
+    Ready(str)
+    /// `line` and `col` are 1-based in the Mermaid source. They are 0 when unknown.
+    Failed { message: str, line: u32, col: u32 }
+}
+
 @derive(Copy)
 pub struct CodeSpan {
     /// Byte range in `HighlightedLine.text`.

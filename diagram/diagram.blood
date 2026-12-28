@@ -22,6 +22,24 @@ pub fn layout_mermaid(src: str, theme: DiagramTheme, max_width: f32) -> MermaidR
     }
 }
 
+pub fn render_mermaid_svg(src: str, theme: DiagramTheme, max_width: f32) -> MermaidSvg {
+    if src.len() > mermaid.DEFAULT_MAX_INPUT_BYTES {
+        return MermaidSvg.Failed {
+            message: "The diagram is larger than the limit of ${mermaid.DEFAULT_MAX_INPUT_BYTES}.",
+            line: 1,
+            col: 1,
+        }
+    }
+    let style = mermaid_style(theme, max_width)
+    try {
+        let diagram = mermaid.parse(src)?
+        let scene = mermaid.layout(diagram, style)?
+        MermaidSvg.Ready(mermaid.to_svg_bare(scene, style))
+    } catch {
+        e => MermaidSvg.Failed { message: mermaid_message(e), line: e.line(), col: e.col() }
+    }
+}
+
 pub fn highlight_code(lang: str, code: str, theme: DiagramTheme) -> Vec<HighlightedLine> {
     if !syntax_supported(lang) { return plain_highlight(code, theme) }
     let lexer = syntax.start(lang)
