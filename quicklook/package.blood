@@ -1,0 +1,9 @@
+Package {
+    name: "bm.quicklook"
+    caps: []
+    ffi: Ffi { symbols: ["bm_ql_render_html"] }
+    deps: [
+        Dep { name: "bm.doc", caps: [] }
+        Dep { name: "bm.diagram", caps: [] }
+    ]
+}

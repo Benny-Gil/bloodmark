@@ -1,0 +1,57 @@
+/// HTML escaping, URL filtering and compact numeric formatting for Quick Look output.
+namespace bm.quicklook
+
+priv fn push_escaped_html(mut out: std.bytes.Bytes, text: str) {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        match b {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            '\'' => out.push_str("&#39;")
+            _ => out.push_byte(b)
+        }
+    }
+}
+
+/// Allows only internal `#fragment` links and `http://`, `https://`, `mailto:` URLs
+/// with no spaces or control characters.
+priv fn is_safe_url(url: str) -> bool {
+    if url.is_empty() { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 { return false }
+    }
+    if url.starts_with("#") { return url.len() > 1 }
+    let low = url.lower()
+    (low.starts_with("https://") && low.len() > 8) || (low.starts_with("http://") && low.len() > 7) || (low.starts_with("mailto:") && low.len() > 7)
+}
+
+/// Formats a finite `f32` with at most two fractional digits and no scientific notation.
+priv fn push_f32(mut out: std.bytes.Bytes, v: f32) {
+    if !std.f32.is_finite(v) {
+        out.push_byte('0')
+        return
+    }
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    if abs_v < 0.005 {
+        out.push_byte('0')
+        return
+    }
+    let clamped = if abs_v > 1_000_000.0 { 1_000_000.0 } else { abs_v.to_f64() }
+    let scaled = (clamped * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    if neg { out.push_byte('-') }
+    out.push_u64(whole)
+    if frac > 0 {
+        out.push_byte('.')
+        let tens = (frac / 10).to_u8()
+        let ones = (frac % 10).to_u8()
+        let zero: u8 = '0'
+        out.push_byte(zero + tens)
+        if ones > 0 { out.push_byte(zero + ones) }
+    }
+}

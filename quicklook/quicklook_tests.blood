@@ -1,0 +1,268 @@
+namespace bm.quicklook
+
+test "render_html outputs self-contained HTML5 with CSP and dark mode" {
+    let html = render_html("# Hello\n\nBody text.", Options { title: "note.md" })
+    assert html.starts_with("<!DOCTYPE html>")
+    assert html.contains("Content-Security-Policy")
+    assert html.contains("default-src 'none'")
+    assert html.contains("prefers-color-scheme: dark")
+    assert html.contains("<title>note.md</title>")
+    assert html.contains("<h1 id=\"hello\">Hello</h1>")
+    assert html.contains("<p>Body text.</p>")
+    assert !html.contains("<script")
+    assert !html.contains("<img")
+}
+
+test "render_html handles empty input cleanly" {
+    let html = render_html("")
+    assert html.contains("This note is empty.")
+    assert html.contains("</html>")
+}
+
+test "render_html renders frontmatter properties and invalid YAML error" {
+    let md = "---\ntitle: Spec\ntags:\n  - bloodmark\n  - quicklook\ncount: 42\npublished: true\nempty_key:\n---\n\nBody"
+    let html = render_html(md)
+    assert html.contains("bm-props")
+    assert html.contains("Properties")
+    assert html.contains("Spec")
+    assert html.contains("#bloodmark")
+    assert html.contains("#quicklook")
+    assert html.contains("42")
+    assert html.contains("true")
+    assert html.contains("empty")
+
+    let bad = render_html("---\n: [broken\n---\n\nBody")
+    assert bad.contains("bm-props-error")
+    assert bad.contains("not valid YAML")
+}
+
+test "render_html renders Obsidian syntax, GFM tables, tasks and callouts" {
+    let md = """
+        **bold** *em* ***both*** ~~del~~ ==mark== `code` #topic/sub
+
+        [[target|Alias]] [[#Section]] ![[inline-embed]]
+
+        ![[block-embed]]
+
+        - [x] done
+        - [ ] todo
+
+        | L | C | R |
+        |:--|:-:|--:|
+        | a | b | c |
+
+        > [!WARNING]
+        > Careful here.
+
+        > [!tip]- Hidden
+        > Secret body.
+
+        > [!info]+ Shown
+        > Open body.
+
+        %%secret comment%%
+        """
+    let html = render_html(md)
+    assert html.contains("<strong>bold</strong>")
+    assert html.contains("<em>em</em>")
+    assert html.contains("<del>del</del>")
+    assert html.contains("<mark>mark</mark>")
+    assert html.contains("<code>code</code>")
+    assert html.contains("#topic/sub")
+    assert html.contains("Alias")
+    assert html.contains("Section")
+    assert html.contains("bm-embed-pill")
+    assert html.contains("inline-embed")
+    assert html.contains("block-embed")
+    assert html.contains("Embedded note (not loaded in Quick Look)")
+    assert html.contains("checked")
+    assert html.contains("bm-align-left")
+    assert html.contains("bm-align-center")
+    assert html.contains("bm-align-right")
+    assert html.contains("bm-tone-warning")
+    assert html.contains("bm-tone-tip")
+    assert html.contains("<details class=\"bm-callout bm-tone-tip\">")
+    assert html.contains("<details class=\"bm-callout bm-tone-info\" open>")
+    assert !html.contains("secret comment")
+}
+
+test "render_html renders Mermaid diagrams as light and dark inline SVGs" {
+    let md = """
+        ```mermaid
+        flowchart LR
+          A[Input] --> B[Output]
+        ```
+
+        ```mermaid
+        sequenceDiagram
+          E->>V: save
+        ```
+
+        ```mermaid
+        stateDiagram-v2
+          [*] --> Ready
+        ```
+
+        ```mermaid
+        pie title Share
+          "A" : 2
+          "B" : 1
+        ```
+
+        ```mermaid
+        gantt
+          title Unsupported
+        ```
+        """
+    let html = render_html(md)
+    assert html.contains("bm-svg-light")
+    assert html.contains("bm-svg-dark")
+    assert html.contains("<svg ")
+    assert html.contains("Input") && html.contains("Output")
+    assert html.contains("save")
+    assert html.contains("Ready")
+    assert html.contains("Share")
+    assert html.contains("bm-failure")
+    assert html.contains("Mermaid cannot draw this diagram")
+}
+
+test "render_html highlights code and escapes HTML inside code blocks" {
+    let md = "```rust\nfn main() { let s = \"<script>x</script>\"; // note\n}\n```"
+    let html = render_html(md)
+    assert html.contains("tok-kw")
+    assert html.contains("tok-str")
+    assert html.contains("tok-cmt")
+    assert !html.contains("<script>")
+    assert html.contains("&lt;script&gt;x&lt;/script&gt;")
+}
+
+test "render_html renders inline and display math SVGs and recovers from bad TeX" {
+    let md = r#"Inline $E=mc^2$ and bad $\frac{1}{$.
+
+$$
+\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
+$$
+
+$$
+\notacommand{x}
+$$"#
+    let html = render_html(md)
+    assert html.contains("bm-math-inline")
+    assert html.contains("bm-math-display")
+    assert html.contains("bm-math-svg")
+    assert html.contains("bm-math-error")
+    assert html.contains("This formula has an error")
+}
+
+test "render_html neutralizes XSS payloads and unsafe link schemes" {
+    let md = """
+        ---
+        title: "<script>alert(1)</script>"
+        tags: ["<img src=x onerror=alert(2)>"]
+        ---
+
+        # <script>h1</script>
+
+        <svg onload=alert(3)> <b>raw</b>
+
+        [bad-js](javascript:alert(4))
+        [bad-data](data:text/html,<script>alert(5)</script>)
+        [bad-file](file:///etc/passwd)
+        [bad-vb](vbscript:msgbox(6))
+        [ok-https](https://example.com/a?b=1&c=2 "t<q>")
+        [ok-mailto](mailto:test@example.com)
+        [ok-anchor](#section)
+
+        ![alt <script>](https://example.com/pic.png "<img onerror=1>")
+
+        > [!note] <script>callout</script>
+        > <iframe src="evil"></iframe>
+
+        ```mermaid
+        flowchart TD
+          A["<script>node</script>"] --> B[ok]
+        ```
+        """
+    let html = render_html(md, Options { title: "<script>title</script>.md" })
+    assert !html.contains("<script>")
+    assert !html.contains("<img")
+    assert !html.contains("<iframe")
+    assert !html.contains("javascript:")
+    assert !html.contains("data:text/html")
+    assert !html.contains("file:///etc/passwd")
+    assert !html.contains("vbscript:")
+    assert html.contains("&lt;script&gt;title&lt;/script&gt;.md")
+    assert html.contains("href=\"https://example.com/a?b=1&amp;c=2\"")
+    assert html.contains("href=\"mailto:test@example.com\"")
+    assert html.contains("href=\"#section\"")
+    assert html.contains("bm-unsafe-link")
+    assert html.contains("bm-card-title")
+}
+
+test "render_html enforces input truncation and diagram limits" {
+    let huge = ""
+    let chunk = "0123456789abcdef"
+    while huge.len() <= MAX_INPUT_BYTES {
+        huge.push(chunk)
+    }
+    let truncated = render_html(huge)
+    assert truncated.contains("Preview truncated")
+
+    let external_trunc = render_html("small", Options { title: "big.md", truncated_from_bytes: 2_097_152 })
+    assert external_trunc.contains("Preview truncated")
+    assert external_trunc.contains("2048 KB")
+
+    let many_diagrams = ""
+    for _ in 0..35 {
+        many_diagrams.push("```mermaid\nflowchart LR\n  A --> B\n```\n\n")
+    }
+    let limited = render_html(many_diagrams)
+    assert limited.contains("diagram limit reached")
+}
+
+test "render_html_cabi decodes invalid UTF-8 lossily and supports buffer retry" {
+    let input: Vec<u8> = [0x23, 0x20, 0x48, 0x69, 0x20, 0xFF, 0x0A]
+    let title: Vec<u8> = b"bad.md"
+    let small: Vec<u8> = Vec.filled(8, 0u8)
+    let need: u64 = 0
+    let status = render_html_cabi(input, title, 0, mut small, mut need)
+    assert status == STATUS_BUFFER_TOO_SMALL
+    assert need > 8
+
+    let buf: Vec<u8> = Vec.filled(need, 0u8)
+    let written: u64 = 0
+    let ok = render_html_cabi(input, title, 0, mut buf, mut written)
+    assert ok == STATUS_OK
+    assert written == need
+    let html = std.text.from_utf8_lossy(buf.view_of()[..written])
+    assert html.contains("<title>bad.md</title>")
+    assert html.contains("Hi ")
+}
+
+test "is_safe_url accepts only fragment, http, https and mailto" {
+    assert is_safe_url("https://example.com")
+    assert is_safe_url("HTTP://EXAMPLE.COM/path")
+    assert is_safe_url("mailto:a@b.co")
+    assert is_safe_url("#heading")
+    assert !is_safe_url("")
+    assert !is_safe_url("#")
+    assert !is_safe_url("https://")
+    assert !is_safe_url("https://example.com/a b")
+    assert !is_safe_url("javascript:alert(1)")
+    assert !is_safe_url("file:///etc/passwd")
+    assert !is_safe_url("data:text/html,hi")
+}
+
+test "push_f32 formats clean numbers without scientific notation" {
+    let out = std.bytes.Bytes.new()
+    push_f32(mut out, 0.0)
+    out.push_byte('|')
+    push_f32(mut out, 12.0)
+    out.push_byte('|')
+    push_f32(mut out, 12.5)
+    out.push_byte('|')
+    push_f32(mut out, -3.25)
+    out.push_byte('|')
+    push_f32(mut out, std.f32.NAN)
+    assert std.text.from_utf8_lossy(out.view_of()) == "0|12|12.5|-3.25|0"
+}

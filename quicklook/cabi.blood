@@ -1,0 +1,25 @@
+/// C ABI entry point exported when `bm.quicklook` is built as a static library.
+namespace bm.quicklook
+
+pub const STATUS_OK: i32 = 0
+pub const STATUS_BUFFER_TOO_SMALL: i32 = 1
+pub const STATUS_OUTPUT_TOO_LARGE: i32 = 2
+
+/// Renders UTF-8 (lossily decoded) Markdown bytes into a standalone HTML5 document.
+/// Always writes the required byte length to `out_len`. Returns `STATUS_OK` when the
+/// output fit in `out`, `STATUS_BUFFER_TOO_SMALL` when the caller should retry with a
+/// buffer of `out_len` bytes, or `STATUS_OUTPUT_TOO_LARGE` above `MAX_OUTPUT_BYTES`.
+@export("bm_ql_render_html")
+pub fn render_html_cabi(markdown: [u8], title: [u8], truncated_from_bytes: u64, mut out: [u8], mut out_len: u64) -> i32 {
+    let md_text = std.text.from_utf8_lossy(markdown)
+    let title_text = std.text.from_utf8_lossy(title)
+    let html = render_html(md_text, Options { title: title_text, truncated_from_bytes })
+    let need = html.len()
+    out_len = need
+    if need > MAX_OUTPUT_BYTES { return STATUS_OUTPUT_TOO_LARGE }
+    if need > out.len() { return STATUS_BUFFER_TOO_SMALL }
+    for i in 0..need {
+        out[i] = html.byte(i)
+    }
+    STATUS_OK
+}
