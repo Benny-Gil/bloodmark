@@ -215,6 +215,56 @@ test "layout_mermaid recovers from invalid unicode source" {
     assert bad is .Failed { .. } || bad is .Ready(_)
 }
 
+test "render_mermaid_svg renders flowchart, sequence, state and pie diagrams" {
+    let flow = render_mermaid_svg("flowchart LR\n  A[Start] --> B[End]\n", .Dark, 680.0)
+    let .Ready(flow_svg) = flow else { assert false; return }
+    assert flow_svg.starts_with("<svg ")
+    assert flow_svg.contains("</svg>")
+    assert !flow_svg.contains("<?xml")
+    assert flow_svg.contains("Start") && flow_svg.contains("End")
+
+    let seq = render_mermaid_svg("sequenceDiagram\n  Alice->>Bob: hi\n", .Light, 680.0)
+    let .Ready(seq_svg) = seq else { assert false; return }
+    assert seq_svg.starts_with("<svg ") && seq_svg.contains("Alice") && seq_svg.contains("Bob")
+
+    let state = render_mermaid_svg("stateDiagram-v2\n  [*] --> Idle\n  Idle --> [*]\n", .Dark, 680.0)
+    let .Ready(state_svg) = state else { assert false; return }
+    assert state_svg.starts_with("<svg ") && state_svg.contains("Idle")
+
+    let pie = render_mermaid_svg("pie title Pets\n  \"Dogs\" : 3\n  \"Cats\" : 1\n", .Light, 680.0)
+    let .Ready(pie_svg) = pie else { assert false; return }
+    assert pie_svg.starts_with("<svg ") && pie_svg.contains("Dogs")
+}
+
+test "render_mermaid_svg produces distinct Dark and Light SVGs" {
+    let src = "flowchart TD\n  A[Alpha] --> B[Beta]\n"
+    let .Ready(dark_svg) = render_mermaid_svg(src, .Dark, 680.0) else { assert false; return }
+    let .Ready(light_svg) = render_mermaid_svg(src, .Light, 680.0) else { assert false; return }
+    assert dark_svg != light_svg
+}
+
+test "render_mermaid_svg escapes hostile XML in labels" {
+    let src = "flowchart TD\n  A[\"<script>alert(1)</script>\"] --> B[Safe]\n"
+    let .Ready(svg) = render_mermaid_svg(src, .Light, 680.0) else { assert false; return }
+    assert !svg.contains("<script>")
+    assert svg.contains("&lt;script&gt;")
+}
+
+test "render_mermaid_svg reports invalid and oversized input" {
+    assert render_mermaid_svg("", .Dark, 680.0) is .Failed { .. }
+    let bad = render_mermaid_svg("flowchart TD\n  A[Start --> B\n", .Light, 680.0)
+    let .Failed { message, line, .. } = bad else { assert false; return }
+    assert !message.is_empty() && line == 2
+
+    let huge = "flowchart TD\n"
+    while huge.len() <= mermaid.DEFAULT_MAX_INPUT_BYTES {
+        huge.push("  NodeA --> NodeB\n")
+    }
+    let over = render_mermaid_svg(huge, .Dark, 680.0)
+    let .Failed { message: over_msg, .. } = over else { assert false; return }
+    assert !over_msg.is_empty()
+}
+
 priv fn unique_colors(lines: Vec<HighlightedLine>) -> u64 {
     let seen: Vec<color.Rgba> = []
     for line in lines {

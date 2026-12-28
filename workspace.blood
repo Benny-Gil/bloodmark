@@ -1,4 +1,4 @@
 Workspace {
-    members: ["doc", "diagram", "vault", "app"]
+    members: ["doc", "diagram", "vault", "quicklook", "app"]
     toolchain: "0.0.23"
 }

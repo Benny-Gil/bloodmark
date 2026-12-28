@@ -1,0 +1,554 @@
+/// Self-contained HTML5 + CSS + inline SVG renderer for macOS Quick Look previews.
+/// Reuses `bm.doc` and `bm.diagram` with strict size, depth and security limits.
+namespace bm.quicklook
+
+pub const MAX_INPUT_BYTES: u64 = 1_048_576
+pub const MAX_OUTPUT_BYTES: u64 = 16_777_216
+
+priv const MAX_MERMAID_DIAGRAMS: u64 = 32
+priv const MAX_MATH_RENDERS: u64 = 200
+priv const MAX_HIGHLIGHT_BYTES: u64 = 262_144
+priv const MAX_RENDER_DEPTH: u64 = 64
+priv const OUTPUT_STOP_BYTES: u64 = MAX_OUTPUT_BYTES - 4096
+priv const DIAGRAM_WIDTH: f32 = 720.0
+
+pub struct Options {
+    pub title: str = ""
+    /// Non-zero when the caller already truncated the file before passing `markdown`.
+    pub truncated_from_bytes: u64 = 0
+}
+
+@derive(Copy)
+priv struct RenderBudget {
+    mermaid_count: u64 = 0
+    math_count: u64 = 0
+    highlight_bytes: u64 = 0
+    depth: u64 = 0
+    output_capped: bool = false
+}
+
+/// Renders a Markdown document as a standalone, network-free HTML5 document with inline SVGs.
+pub fn render_html(markdown: str, opts: Options = Options {}) -> str {
+    let input_truncated = markdown.len() > MAX_INPUT_BYTES
+    let stop = if input_truncated { markdown.floor_char_boundary(MAX_INPUT_BYTES) } else { markdown.len() }
+    let truncated_from = if opts.truncated_from_bytes > 0 { opts.truncated_from_bytes } else if input_truncated { markdown.len() } else { 0 }
+
+    let doc = if input_truncated { bm.doc.parse(markdown[..stop].clone()) } else { bm.doc.parse(markdown) }
+    let out = std.bytes.Bytes.with_capacity(if stop * 4 > 4096 { stop * 4 } else { 4096 })
+    let budget = RenderBudget {}
+
+    out.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    out.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">")
+    out.push_str("<title>")
+    push_escaped_html(mut out, if opts.title.is_empty() { "Bloodmark Preview" } else { opts.title })
+    out.push_str("</title><style>")
+    out.push_str(PREVIEW_CSS)
+    out.push_str("</style></head><body><main class=\"bm-page\">")
+
+    if truncated_from > 0 {
+        out.push_str("<div class=\"bm-banner\">Preview truncated: showing the first ")
+        out.push_u64(MAX_INPUT_BYTES / 1024)
+        out.push_str(" KB of ")
+        out.push_u64(truncated_from / 1024)
+        out.push_str(" KB.</div>")
+    }
+
+    if doc.frontmatter is .Some(fm) {
+        render_frontmatter(mut out, fm)
+    }
+
+    if doc.blocks.is_empty() {
+        out.push_str("<p class=\"bm-empty\">This note is empty.</p>")
+    } else {
+        render_blocks(mut out, mut budget, doc.blocks)
+    }
+
+    if budget.output_capped {
+        out.push_str("<div class=\"bm-banner\">Preview truncated because the rendered HTML reached the size limit.</div>")
+    }
+
+    out.push_str("</main></body></html>")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn render_frontmatter(mut out: std.bytes.Bytes, fm: bm.doc.Frontmatter) {
+    out.push_str("<details class=\"bm-props\" open><summary>Properties</summary>")
+    if fm.error is .Some(message) {
+        out.push_str("<div class=\"bm-props-error\">The properties are not valid YAML: ")
+        push_escaped_html(mut out, message)
+        out.push_str("</div>")
+    }
+    if !fm.properties.is_empty() {
+        out.push_str("<div class=\"bm-props-grid\">")
+        for prop in fm.properties {
+            if out.len() >= OUTPUT_STOP_BYTES { break }
+            out.push_str("<div class=\"bm-prop-key\">")
+            push_escaped_html(mut out, prop.key)
+            out.push_str("</div><div class=\"bm-prop-val\">")
+            render_property_value(mut out, prop.key, prop.value)
+            out.push_str("</div>")
+        }
+        out.push_str("</div>")
+    }
+    out.push_str("</details>")
+}
+
+priv fn render_property_value(mut out: std.bytes.Bytes, key: str, value: bm.doc.PropertyValue) {
+    match value {
+        .Empty => out.push_str("<span class=\"bm-prop-empty\">empty</span>")
+        .Text(t) | .Number(t) => push_escaped_html(mut out, t)
+        .Bool(b) => out.push_str(if b { "✓ true" } else { "✗ false" })
+        .List(items) => {
+            let low = key.lower()
+            let is_tags = low == "tags" || low == "tag"
+            for item in items {
+                if is_tags {
+                    out.push_str("<span class=\"bm-tag\">#")
+                    push_escaped_html(mut out, item)
+                    out.push_str("</span>")
+                } else {
+                    out.push_str("<span class=\"bm-prop-chip\">")
+                    push_escaped_html(mut out, item)
+                    out.push_str("</span>")
+                }
+            }
+        }
+    }
+}
+
+priv fn render_blocks(mut out: std.bytes.Bytes, mut budget: RenderBudget, blocks: Vec<bm.doc.Block>) {
+    if budget.depth >= MAX_RENDER_DEPTH {
+        out.push_str("<div class=\"bm-banner\">Maximum nesting depth reached.</div>")
+        return
+    }
+    budget.depth += 1
+    for block in blocks {
+        if out.len() >= OUTPUT_STOP_BYTES {
+            budget.output_capped = true
+            break
+        }
+        render_block(mut out, mut budget, block)
+    }
+    budget.depth -= 1
+}
+
+priv fn render_block(mut out: std.bytes.Bytes, mut budget: RenderBudget, block: bm.doc.Block) {
+    match block.kind {
+        .Heading { level, slug, inlines } => {
+            let lvl = if level < 1 { 1 } else if level > 6 { 6 } else { level }
+            out.push_str("<h")
+            out.push_u64(lvl)
+            out.push_str(" id=\"")
+            push_escaped_html(mut out, slug)
+            out.push_str("\">")
+            render_inlines(mut out, mut budget, inlines)
+            out.push_str("</h")
+            out.push_u64(lvl)
+            out.push_byte('>')
+        }
+        .Paragraph(inlines) => {
+            if inlines.len() == 1 && inlines[0].kind is .Embed(link) {
+                render_embed_card(mut out, link)
+            } else if inlines.len() == 1 && inlines[0].kind is .Image { url, alt, title } {
+                render_image_card(mut out, url, alt, title)
+            } else {
+                out.push_str("<p>")
+                render_inlines(mut out, mut budget, inlines)
+                out.push_str("</p>")
+            }
+        }
+        .Quote(body) => {
+            out.push_str("<blockquote>")
+            render_blocks(mut out, mut budget, body)
+            out.push_str("</blockquote>")
+        }
+        .Callout(c) => render_callout(mut out, mut budget, c)
+        .List(list) => render_list(mut out, mut budget, list)
+        .Table(table) => render_table(mut out, mut budget, table)
+        .CodeBlock { lang, code } => render_code_block(mut out, mut budget, lang, code)
+        .MermaidBlock(src) => render_mermaid_block(mut out, mut budget, src)
+        .MathBlock(tex) => render_math_block(mut out, mut budget, tex)
+        .EmbedBlock(link) => render_embed_card(mut out, link)
+        .Rule => out.push_str("<hr>")
+    }
+}
+
+priv fn render_callout(mut out: std.bytes.Bytes, mut budget: RenderBudget, c: bm.doc.Callout) {
+    let tone = callout_tone_class(c.kind)
+    let icon = callout_icon_svg(c.kind)
+    if c.foldable {
+        out.push_str("<details class=\"bm-callout ")
+        out.push_str(tone)
+        if c.default_open { out.push_str("\" open>") } else { out.push_str("\">") }
+        out.push_str("<summary class=\"bm-callout-head\">")
+    } else {
+        out.push_str("<div class=\"bm-callout ")
+        out.push_str(tone)
+        out.push_str("\"><div class=\"bm-callout-head\">")
+    }
+    out.push_str("<span class=\"bm-callout-icon\">")
+    out.push_str(icon)
+    out.push_str("</span><span class=\"bm-callout-title\">")
+    if c.title.is_empty() {
+        push_escaped_html(mut out, capitalize(c.kind))
+    } else {
+        render_inlines(mut out, mut budget, c.title)
+    }
+    out.push_str("</span>")
+    if c.foldable {
+        out.push_str("<span class=\"bm-callout-chevron\" aria-hidden=\"true\">▸</span></summary>")
+    } else {
+        out.push_str("</div>")
+    }
+    if !c.body.is_empty() {
+        out.push_str("<div class=\"bm-callout-body\">")
+        render_blocks(mut out, mut budget, c.body)
+        out.push_str("</div>")
+    }
+    out.push_str(if c.foldable { "</details>" } else { "</div>" })
+}
+
+priv fn capitalize(word: str) -> str {
+    if word.is_empty() || word.byte(0) < 'a' || word.byte(0) > 'z' { return word.clone() }
+    "${word[..1].upper()}${word[1..]}"
+}
+
+priv fn render_list(mut out: std.bytes.Bytes, mut budget: RenderBudget, list: bm.doc.List) {
+    let has_tasks = false
+    for item in list.items {
+        if item.task.is_some() { has_tasks = true }
+    }
+    if list.ordered {
+        out.push_str("<ol")
+        if list.start != 1 {
+            out.push_str(" start=\"")
+            out.push_u64(list.start)
+            out.push_byte('"')
+        }
+        out.push_byte('>')
+    } else if has_tasks {
+        out.push_str("<ul class=\"bm-task-list\">")
+    } else {
+        out.push_str("<ul>")
+    }
+    for item in list.items {
+        if out.len() >= OUTPUT_STOP_BYTES {
+            budget.output_capped = true
+            break
+        }
+        if item.task is .Some(task) {
+            out.push_str(if task.checked { "<li class=\"bm-task-item bm-task-done\"><input type=\"checkbox\" disabled checked><div class=\"bm-task-body\">" } else { "<li class=\"bm-task-item\"><input type=\"checkbox\" disabled><div class=\"bm-task-body\">" })
+            render_blocks(mut out, mut budget, item.blocks)
+            out.push_str("</div></li>")
+        } else {
+            out.push_str("<li>")
+            render_blocks(mut out, mut budget, item.blocks)
+            out.push_str("</li>")
+        }
+    }
+    out.push_str(if list.ordered { "</ol>" } else { "</ul>" })
+}
+
+priv fn render_table(mut out: std.bytes.Bytes, mut budget: RenderBudget, table: bm.doc.Table) {
+    if table.headers.is_empty() { return }
+    out.push_str("<div class=\"bm-table-wrap\"><table><thead><tr>")
+    for c in 0..table.headers.len() {
+        let align: bm.doc.Alignment = if c < table.alignments.len() { table.alignments[c] } else { .None }
+        out.push_str("<th")
+        push_align_class(mut out, align)
+        out.push_byte('>')
+        render_inlines(mut out, mut budget, table.headers[c].inlines)
+        out.push_str("</th>")
+    }
+    out.push_str("</tr></thead>")
+    if !table.rows.is_empty() {
+        out.push_str("<tbody>")
+        for row in table.rows {
+            if out.len() >= OUTPUT_STOP_BYTES {
+                budget.output_capped = true
+                break
+            }
+            out.push_str("<tr>")
+            for c in 0..table.headers.len() {
+                let align: bm.doc.Alignment = if c < table.alignments.len() { table.alignments[c] } else { .None }
+                out.push_str("<td")
+                push_align_class(mut out, align)
+                out.push_byte('>')
+                if c < row.len() {
+                    render_inlines(mut out, mut budget, row[c].inlines)
+                }
+                out.push_str("</td>")
+            }
+            out.push_str("</tr>")
+        }
+        out.push_str("</tbody>")
+    }
+    out.push_str("</table></div>")
+}
+
+priv fn push_align_class(mut out: std.bytes.Bytes, align: bm.doc.Alignment) {
+    match align {
+        .Left => out.push_str(" class=\"bm-align-left\"")
+        .Center => out.push_str(" class=\"bm-align-center\"")
+        .Right => out.push_str(" class=\"bm-align-right\"")
+        .None => {}
+    }
+}
+
+priv fn render_code_block(mut out: std.bytes.Bytes, mut budget: RenderBudget, lang: str, code: str) {
+    out.push_str("<div class=\"bm-code\">")
+    if !lang.is_empty() {
+        out.push_str("<div class=\"bm-code-lang\">")
+        push_escaped_html(mut out, lang)
+        out.push_str("</div>")
+    }
+    out.push_str("<pre><code>")
+    let trimmed = lang.trim()
+    if !trimmed.is_empty() && budget.highlight_bytes + code.len() <= MAX_HIGHLIGHT_BYTES {
+        budget.highlight_bytes += code.len()
+        let lines = bm.diagram.highlight_code(trimmed, code, .Dark)
+        for i in 0..lines.len() {
+            if i > 0 { out.push_byte('\n') }
+            let line: view bm.diagram.HighlightedLine = lines[i]
+            for span in line.spans {
+                if span.start <= span.end && span.end <= line.text.len() && line.text.is_char_boundary(span.start) && line.text.is_char_boundary(span.end) {
+                    let cls = tone_class(span.tone)
+                    let seg: view str = line.text[span.start..span.end]
+                    if cls.is_empty() {
+                        push_escaped_html(mut out, seg)
+                    } else {
+                        out.push_str("<span class=\"")
+                        out.push_str(cls)
+                        out.push_str("\">")
+                        push_escaped_html(mut out, seg)
+                        out.push_str("</span>")
+                    }
+                }
+            }
+        }
+    } else {
+        push_escaped_html(mut out, code)
+    }
+    out.push_str("</code></pre></div>")
+}
+
+priv fn tone_class(tone: syntax.Tone) -> str {
+    match tone {
+        .Keyword => "tok-kw"
+        .Type => "tok-ty"
+        .StringLit => "tok-str"
+        .Number => "tok-num"
+        .Comment => "tok-cmt"
+        .Function => "tok-fn"
+        .Operator => "tok-op"
+        .Punctuation => "tok-punc"
+        .Constant => "tok-const"
+        .Property => "tok-prop"
+        .Parameter => "tok-param"
+        .Variable => "tok-var"
+        .Info => "tok-info"
+        .Addition => "tok-add"
+        .Deletion => "tok-del"
+        .Plain | .Space => ""
+    }
+}
+
+priv fn render_mermaid_block(mut out: std.bytes.Bytes, mut budget: RenderBudget, src: str) {
+    if budget.mermaid_count >= MAX_MERMAID_DIAGRAMS {
+        out.push_str("<div class=\"bm-code\"><div class=\"bm-code-lang\">mermaid (diagram limit reached)</div><pre><code>")
+        push_escaped_html(mut out, src)
+        out.push_str("</code></pre></div>")
+        return
+    }
+    budget.mermaid_count += 1
+    let light = bm.diagram.render_mermaid_svg(src, .Light, DIAGRAM_WIDTH)
+    let dark = bm.diagram.render_mermaid_svg(src, .Dark, DIAGRAM_WIDTH)
+    match (light, dark) {
+        (.Ready(light_svg), .Ready(dark_svg)) => {
+            out.push_str("<figure class=\"bm-mermaid\"><div class=\"bm-svg-light\">")
+            out.push_str(light_svg)
+            out.push_str("</div><div class=\"bm-svg-dark\">")
+            out.push_str(dark_svg)
+            out.push_str("</div></figure>")
+        }
+        (.Failed { message, line, col }, _) | (_, .Failed { message, line, col }) => {
+            let title = if line > 0 { "Mermaid cannot draw this diagram (line $line, column $col)" } else { "Mermaid cannot draw this diagram" }
+            render_failure_card(mut out, title, message, src)
+        }
+    }
+}
+
+priv fn render_math_block(mut out: std.bytes.Bytes, mut budget: RenderBudget, tex: str) {
+    if budget.math_count >= MAX_MATH_RENDERS {
+        out.push_str("<div class=\"bm-math-display\"><code class=\"bm-math-fallback\">")
+        push_escaped_html(mut out, tex)
+        out.push_str("</code></div>")
+        return
+    }
+    budget.math_count += 1
+    match bm.diagram.render_math(tex, true, .Light) {
+        .Ready { layout, .. } => {
+            out.push_str("<div class=\"bm-math-display\">")
+            push_math_svg(mut out, layout, true)
+            out.push_str("</div>")
+        }
+        .Failed { message, .. } => render_failure_card(mut out, "This formula has an error", message, tex)
+    }
+}
+
+priv fn render_inline_math(mut out: std.bytes.Bytes, mut budget: RenderBudget, tex: str) {
+    if budget.math_count >= MAX_MATH_RENDERS {
+        out.push_str("<code class=\"bm-math-fallback\">")
+        push_escaped_html(mut out, tex)
+        out.push_str("</code>")
+        return
+    }
+    budget.math_count += 1
+    match bm.diagram.render_math(tex, false, .Light) {
+        .Ready { layout, .. } => {
+            out.push_str("<span class=\"bm-math-inline\">")
+            push_math_svg(mut out, layout, false)
+            out.push_str("</span>")
+        }
+        .Failed { message, .. } => {
+            out.push_str("<code class=\"bm-math-error\" title=\"")
+            push_escaped_html(mut out, message)
+            out.push_str("\">")
+            push_escaped_html(mut out, tex)
+            out.push_str("</code>")
+        }
+    }
+}
+
+priv fn render_failure_card(mut out: std.bytes.Bytes, title: str, detail: str, src: str) {
+    out.push_str("<div class=\"bm-failure\"><div class=\"bm-failure-title\">")
+    push_escaped_html(mut out, title)
+    out.push_str("</div><div class=\"bm-failure-detail\">")
+    push_escaped_html(mut out, detail)
+    out.push_str("</div><pre>")
+    push_escaped_html(mut out, src.trim_end())
+    out.push_str("</pre></div>")
+}
+
+priv fn render_embed_card(mut out: std.bytes.Bytes, link: bm.doc.LinkTarget) {
+    out.push_str("<div class=\"bm-card\"><span class=\"bm-card-icon\">")
+    out.push_str(CARD_ICON_EMBED)
+    out.push_str("</span><div><div class=\"bm-card-title\">")
+    push_escaped_html(mut out, link_label(link))
+    out.push_str("</div><div class=\"bm-card-detail\">Embedded note (not loaded in Quick Look)</div></div></div>")
+}
+
+priv fn render_image_card(mut out: std.bytes.Bytes, url: str, alt: str, title: Option<str>) {
+    let heading = if alt.is_empty() { url } else { alt }
+    let detail = match title {
+        .Some(t) => if t.is_empty() { url.clone() } else { "$url — $t" }
+        .None => url.clone()
+    }
+    out.push_str("<div class=\"bm-card\"><span class=\"bm-card-icon\">")
+    out.push_str(CARD_ICON_IMAGE)
+    out.push_str("</span><div><div class=\"bm-card-title\">")
+    push_escaped_html(mut out, heading)
+    out.push_str("</div><div class=\"bm-card-detail\">")
+    push_escaped_html(mut out, detail)
+    out.push_str("</div></div></div>")
+}
+
+priv fn render_inlines(mut out: std.bytes.Bytes, mut budget: RenderBudget, inlines: Vec<bm.doc.Inline>) {
+    if budget.depth >= MAX_RENDER_DEPTH { return }
+    budget.depth += 1
+    for item in inlines {
+        if out.len() >= OUTPUT_STOP_BYTES {
+            budget.output_capped = true
+            break
+        }
+        render_inline(mut out, mut budget, item)
+    }
+    budget.depth -= 1
+}
+
+priv fn render_inline(mut out: std.bytes.Bytes, mut budget: RenderBudget, item: bm.doc.Inline) {
+    match item.kind {
+        .Text(t) => push_escaped_html(mut out, t)
+        .Em(kids) => {
+            out.push_str("<em>")
+            render_inlines(mut out, mut budget, kids)
+            out.push_str("</em>")
+        }
+        .Strong(kids) => {
+            out.push_str("<strong>")
+            render_inlines(mut out, mut budget, kids)
+            out.push_str("</strong>")
+        }
+        .Del(kids) => {
+            out.push_str("<del>")
+            render_inlines(mut out, mut budget, kids)
+            out.push_str("</del>")
+        }
+        .Highlight(kids) => {
+            out.push_str("<mark>")
+            render_inlines(mut out, mut budget, kids)
+            out.push_str("</mark>")
+        }
+        .Code(code) => {
+            out.push_str("<code>")
+            push_escaped_html(mut out, code)
+            out.push_str("</code>")
+        }
+        .Tag(name) => {
+            out.push_str("<span class=\"bm-tag\">#")
+            push_escaped_html(mut out, name)
+            out.push_str("</span>")
+        }
+        .InlineMath(tex) => render_inline_math(mut out, mut budget, tex)
+        .Link { url, title, children } => {
+            if is_safe_url(url) {
+                out.push_str("<a href=\"")
+                push_escaped_html(mut out, url)
+                if title is .Some(t) {
+                    out.push_str("\" title=\"")
+                    push_escaped_html(mut out, t)
+                }
+                out.push_str("\" rel=\"noreferrer noopener\">")
+                if children.is_empty() {
+                    push_escaped_html(mut out, url)
+                } else {
+                    render_inlines(mut out, mut budget, children)
+                }
+                out.push_str("</a>")
+            } else {
+                out.push_str("<span class=\"bm-unsafe-link\" title=\"Unsafe link blocked\">")
+                if children.is_empty() {
+                    push_escaped_html(mut out, url)
+                } else {
+                    render_inlines(mut out, mut budget, children)
+                }
+                out.push_str("</span>")
+            }
+        }
+        .WikiLink(link) => {
+            out.push_str("<span class=\"bm-wikilink\">")
+            push_escaped_html(mut out, link_label(link))
+            out.push_str("</span>")
+        }
+        .Embed(link) => {
+            out.push_str("<span class=\"bm-embed-pill\">")
+            push_escaped_html(mut out, link_label(link))
+            out.push_str("</span>")
+        }
+        .Image { url, alt, .. } => {
+            out.push_str("<span class=\"bm-image-pill\">")
+            push_escaped_html(mut out, if alt.is_empty() { url } else { alt })
+            out.push_str("</span>")
+        }
+        .Break { hard } => out.push_str(if hard { "<br>" } else { " " })
+    }
+}
+
+priv fn link_label(link: bm.doc.LinkTarget) -> str {
+    if link.alias is .Some(alias) { return alias.clone() }
+    match link.heading {
+        .Some(h) => if link.target.is_empty() { h.clone() } else { "${link.target} › $h" }
+        .None => link.target.clone()
+    }
+}

@@ -1,15 +1,16 @@
 # Architecture
 
-Bloodmark is a native macOS editor for Obsidian and GitHub Flavored Markdown notes. It is a Blood v0.0.23 workspace with four packages.
+Bloodmark is a native macOS editor for Obsidian and GitHub Flavored Markdown notes. It is a Blood v0.0.23 workspace with five packages.
 
 | Package | Folder | Job | Host access |
 |---|---|---|---|
 | `bm.doc` | `doc/` | Parses Markdown into `Doc` | none (`caps: []`) |
-| `bm.diagram` | `diagram/` | Lays out Mermaid, code and math as plain geometry | none (`caps: []`) |
+| `bm.diagram` | `diagram/` | Lays out Mermaid, code and math as plain geometry and SVG | none (`caps: []`) |
 | `bm.vault` | `vault/` | Scans, searches, loads, saves and polls notes | `.Env`, `.Fs` |
+| `bm.quicklook` | `quicklook/` | Renders standalone HTML5 + inline SVG for Quick Look (`@export` staticlib) | none (`caps: []`) |
 | `bm.app` | `app/` | Draws the window and owns the state | all, through `main` |
 
-`bm.app` depends on the other three packages. Those three do not depend on each other.
+`bm.app` depends on `bm.doc`, `bm.diagram` and `bm.vault`. `bm.quicklook` depends on `bm.doc` and `bm.diagram`. `bm.doc`, `bm.diagram` and `bm.vault` do not depend on each other.
 
 ## Rules for changes
 
@@ -44,6 +45,7 @@ Render one frame to a file without a window:
 | `bm.doc` | `md`, `yaml` |
 | `bm.diagram` | `mermaid`, `color`, `syntax`, `math.tex` |
 | `bm.vault` | `fuzzy`, `walk` (`caps: [.Env, .Fs]`, `allow_ffi: true`) |
+| `bm.quicklook` | `bm.doc`, `bm.diagram` (`caps: []`, `ffi: Ffi { symbols: ["bm_ql_render_html"] }`) |
 | `bm.app` | `bm.doc`, `bm.diagram`, `bm.vault` (`allow_ffi: true`), `ui` (`allow_ffi: true`, `allow_callbacks: ["blood_ui_live_relayout_cb"]`), `ui.app` (`allow_ffi: true`) |
 
 `package.lock` pins 19 packages to the tag `v0.0.23`, commit `f3fc22cb0beab5bef698feaf274a7d472deb61af`. The packages that you do not name directly are `abi`, `ansi`, `html`, `xml`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan` and `ui.tokens`.
@@ -87,11 +89,13 @@ The contract:
 ```blood
 pub enum DiagramTheme { Dark, Light }
 pub enum MermaidRender { Ready(mermaid.Scene), Failed { message: str, line: u32, col: u32 } }
+pub enum MermaidSvg { Ready(str), Failed { message: str, line: u32, col: u32 } }
 pub struct CodeSpan { start: u64, end: u64, tone: syntax.Tone, color: color.Rgba }
 pub struct HighlightedLine { text: str, spans: Vec<CodeSpan> }
 pub enum MathRender { Ready { layout: math.tex.MathBox, ink: color.Rgba }, Failed { tex: str, message: str } }
 
 pub fn layout_mermaid(src: str, theme: DiagramTheme, max_width: f32) -> MermaidRender
+pub fn render_mermaid_svg(src: str, theme: DiagramTheme, max_width: f32) -> MermaidSvg
 pub fn highlight_code(lang: str, code: str, theme: DiagramTheme) -> Vec<HighlightedLine>
 pub fn render_math(tex: str, display: bool, theme: DiagramTheme) -> MathRender
 pub fn pretty_math(tex: str) -> str
@@ -100,6 +104,7 @@ pub fn pretty_math(tex: str) -> str
 No function fails. Bad input gives `Failed`, and the preview shows its message.
 
 - `mermaid.Scene` has a top-left origin with y down. Multiply by `scene.fit_scale` when you paint.
+- `render_mermaid_svg` calls `mermaid.to_svg_bare` with the same `DiagramTheme` palette as `layout_mermaid`. It returns a static `<svg>` fragment without scripts or `foreignObject`, escaping XML text in labels.
 - `math.tex.MathBox` has a baseline origin with y up. Subtract y from the baseline when you paint.
 - `color.Rgba` and `ui.Color` both hold linear `r`, `g`, `b`, `a` values. Copy the fields without a conversion.
 - `CodeSpan` ranges are byte ranges in `HighlightedLine.text`. They cover the line without gaps.
@@ -198,6 +203,27 @@ pub fn display_name(rel: str) -> str
 - It reports the root folder as the first event, and it reports paths below `/private/var` for a root below `/var`.
 
 Polling needs only `std.sys.Fs`. The window has few open files, so a `stat` for each one is cheap.
+
+## `bm.quicklook`
+
+```blood
+pub const MAX_INPUT_BYTES: u64 = 1_048_576
+pub const MAX_OUTPUT_BYTES: u64 = 16_777_216
+pub const STATUS_OK: i32 = 0
+pub const STATUS_BUFFER_TOO_SMALL: i32 = 1
+pub const STATUS_OUTPUT_TOO_LARGE: i32 = 2
+
+pub struct Options { pub title: str = "", pub truncated_from_bytes: u64 = 0 }
+
+pub fn render_html(markdown: str, opts: Options = Options {}) -> str
+@export("bm_ql_render_html")
+pub fn render_html_cabi(markdown: [u8], title: [u8], truncated_from_bytes: u64, mut out: [u8], mut out_len: u64) -> i32
+```
+
+- **In-process static library:** `scripts/bundle-macos.sh` builds `bm.quicklook` with `blood build bm.quicklook --emit staticlib --emit-header ...` and links it directly into `macos/BloodmarkQuickLook/PreviewProvider.swift` (`BloodmarkQuickLook.appex`). The Quick Look extension spawns no subprocesses and needs only `com.apple.security.app-sandbox` and `com.apple.security.files.user-selected.read-only`.
+- **Self-contained output:** emits HTML5 with inline CSS matching Bloodmark's light and dark palettes (`@media (prefers-color-scheme: dark)`), a `Content-Security-Policy` of `default-src 'none'; style-src 'unsafe-inline';`, dual light/dark bare inline `<svg>` Mermaid diagrams, baseline-aligned `currentColor` inline `<svg>` math from `math.tex.MathBox`, syntax token spans, `<details>` for frontmatter and foldable callouts, and static cards for images and note embeds (no `<img>` tags, no network access, no filesystem reads).
+- **Security and resource bounds:** escapes HTML in text, headings, code, frontmatter, callouts, math, and titles; allows only `#fragment`, `http://`, `https://`, and `mailto:` URLs without spaces or control bytes; truncates input at 1 MB, caps rendered output at 16 MB, and limits Mermaid diagrams (32), math renders (200), syntax highlighting (256 KB), and nesting depth (64).
+- **Extension lifecycle:** `PreviewProvider` uses `QLPreviewProvider` with `QLIsDataBasedPreview = true` returning `.html` via `QLPreviewReply`, calls `blood_thread_enter()` / `blood_thread_leave()` per request, checks `blood_last_trap_code()`, and retries once if `STATUS_BUFFER_TOO_SMALL` is returned.
 
 ## `bm.app`
 

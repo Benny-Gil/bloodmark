@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" width="128" height="128" alt="Bloodmark logo" />
+</p>
+
 # Bloodmark
 
 A native macOS editor with a live preview for Obsidian and GitHub Flavored Markdown notes, written in [Blood](https://github.com/anomalyco/blood) and drawn with Metal.
@@ -16,6 +20,7 @@ A native macOS editor with a live preview for Obsidian and GitHub Flavored Markd
 - **Vault and quick switcher:** a folder tree, a fuzzy note search and new notes. Bloodmark reads `.md` and `.markdown` files and respects `.gitignore`.
 - **Safe files:** atomic saves and live reload after an external edit. Bloodmark shows a warning before a save can replace the text of another program.
 - **Themes:** dark and light.
+- **macOS Quick Look:** press `Space` on `.md` or `.markdown` files in Finder, Spotlight or Desktop to preview GFM, Obsidian syntax, callouts, properties, syntax highlighting, math and Mermaid diagrams as inline SVG (no network requests).
 
 ## Requirements
 
@@ -43,6 +48,29 @@ The general form is `./bloodmark [path] [flags]`. `path` is a vault folder or on
 ./bloodmark samples --mode preview --theme light --headless-render preview.png --frames 5
 ```
 
+### macOS app bundle and Quick Look
+
+To package the compiled binary, icon, and sandboxed `BloodmarkQuickLook.appex` preview extension into `Bloodmark.app` (installed to `~/Applications/Bloodmark.app` by default):
+
+```sh
+./scripts/bundle-macos.sh
+open -a Bloodmark
+```
+
+The script compiles `bm.quicklook` as a static library, links it directly into `Contents/PlugIns/BloodmarkQuickLook.appex` with `swiftc`, signs inside-out (extension with App Sandbox entitlements, then app bundle), verifies the signature, and registers the bundle with LaunchServices and PlugInKit.
+
+To enable previews in Finder, Spotlight and Desktop, turn on **Bloodmark Quick Look** under **System Settings → General → Login Items & Extensions → Quick Look**. If another Markdown Quick Look extension is installed, disable the other one or keep Bloodmark selected there.
+
+| Option / env | Meaning |
+|---|---|
+| `--build` | Compile `bloodmark` (`blood build bm.app.main`) before bundling |
+| `--binary <path>` / `BLOODMARK_BIN` | Package an existing `bloodmark` binary |
+| `--output <path>` / `BLOODMARK_APP` | Choose a different `.app` destination |
+| `--no-quicklook` | Skip building and embedding `BloodmarkQuickLook.appex` |
+| `CODESIGN_IDENTITY` | Signing identity (defaults to `-` for local ad-hoc signing; non-ad-hoc identities enable hardened runtime) |
+
+Without `CODESIGN_IDENTITY`, the script produces a locally ad-hoc-signed bundle (no Developer ID signature or notarization), which is intended for local use on your own Mac.
+
 ## Keyboard shortcuts
 
 | Keys | Action |
@@ -58,13 +86,14 @@ The general form is `./bloodmark [path] [flags]`. `path` is a vault folder or on
 
 ## Architecture
 
-Bloodmark is a Blood workspace with four packages. The first three do not depend on each other.
+Bloodmark is a Blood workspace with five packages. The first three do not depend on each other.
 
 | Package | Job |
 |---|---|
 | [`bm.doc`](doc/) | Parses Markdown into a document model. It has no host access |
-| [`bm.diagram`](diagram/) | Lays out Mermaid, code and math as plain geometry. It has no host access |
+| [`bm.diagram`](diagram/) | Lays out Mermaid, code and math as plain geometry and SVG. It has no host access |
 | [`bm.vault`](vault/) | Scans, searches, loads, saves and polls notes |
+| [`bm.quicklook`](quicklook/) | Exports self-contained HTML5 + inline SVG for the macOS Quick Look extension (`macos/BloodmarkQuickLook/`) |
 | [`bm.app`](app/) | Draws the window and owns the state |
 
 [ARCHITECTURE.md](ARCHITECTURE.md) describes the contracts of the packages and the known problems of Blood 0.0.23.
@@ -84,6 +113,10 @@ blood test
 - **Embedded notes:** a checkbox in an embedded note shows its state, but it does not react to a click.
 - **Platform:** Bloodmark supports macOS on Apple Silicon only. There is no signed app or installer.
 - **Language:** a new Blood version can break the build, because Blood has no compatibility promise before 1.0. `workspace.blood` pins version 0.0.23.
+
+## Contributing
+
+Bug reports, documentation fixes, feature proposals, and pull requests (including cross-platform work such as Linux support) are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, the verification gate, and the pull request format.
 
 ## License
 

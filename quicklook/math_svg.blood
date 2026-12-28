@@ -1,0 +1,123 @@
+/// Converts a `math.tex.MathBox` (baseline origin, y up) into an inline SVG fragment (y down).
+namespace bm.quicklook
+
+priv fn push_math_svg(mut out: std.bytes.Bytes, layout: math.tex.MathBox, display: bool) {
+    let pad: f32 = if display { 6.0 } else { 2.0 }
+    let raw_w = if std.f32.is_finite(layout.width) && layout.width > 1.0 { layout.width } else { 1.0 }
+    let raw_h = if std.f32.is_finite(layout.height) { layout.height } else { 0.0 }
+    let raw_d = if std.f32.is_finite(layout.depth) { layout.depth } else { 0.0 }
+    let span_y = if raw_h + raw_d > 1.0 { raw_h + raw_d } else { 1.0 }
+    let w = raw_w + 2.0 * pad
+    let h = span_y + 2.0 * pad
+    let base = pad + raw_h
+
+    out.push_str("<svg class=\"bm-math-svg\" xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    push_f32(mut out, w)
+    out.push_str("pt\" height=\"")
+    push_f32(mut out, h)
+    out.push_str("pt\" viewBox=\"0 0 ")
+    push_f32(mut out, w)
+    out.push_byte(' ')
+    push_f32(mut out, h)
+    if !display {
+        let drop = if raw_d + pad > 0.0 { raw_d + pad } else { 0.0 }
+        out.push_str("\" style=\"vertical-align:-")
+        push_f32(mut out, drop)
+        out.push_str("pt;")
+    }
+    out.push_str("\" role=\"img\">")
+
+    for i in 0..layout.items.len() {
+        match layout.items[i] {
+            .Glyph { x, y, size, codepoint, .. } => {
+                let ch = std.text.Char.check(codepoint) ?? std.text.Char(0xFFFD)
+                let one = ""
+                one.push_char(ch)
+                out.push_str("<text x=\"")
+                push_f32(mut out, pad + x)
+                out.push_str("\" y=\"")
+                push_f32(mut out, base - y)
+                out.push_str("\" font-size=\"")
+                push_f32(mut out, size)
+                out.push_str("\" fill=\"")
+                push_item_color(mut out, layout, i)
+                out.push_str("\">")
+                push_escaped_html(mut out, one)
+                out.push_str("</text>")
+            }
+            .Text { x, y, size, byte_off, byte_len } => {
+                let from = byte_off.to_u64()
+                let stop = from + byte_len.to_u64()
+                if from <= stop && stop <= layout.text.len() && layout.text.is_char_boundary(from) && layout.text.is_char_boundary(stop) {
+                    let run: view str = layout.text[from..stop]
+                    out.push_str("<text x=\"")
+                    push_f32(mut out, pad + x)
+                    out.push_str("\" y=\"")
+                    push_f32(mut out, base - y)
+                    out.push_str("\" font-size=\"")
+                    push_f32(mut out, size)
+                    out.push_str("\" fill=\"")
+                    push_item_color(mut out, layout, i)
+                    out.push_str("\">")
+                    push_escaped_html(mut out, run)
+                    out.push_str("</text>")
+                }
+            }
+            .Rule { x, y, width, height } => {
+                out.push_str("<rect x=\"")
+                push_f32(mut out, pad + x)
+                out.push_str("\" y=\"")
+                push_f32(mut out, base - (y + height))
+                out.push_str("\" width=\"")
+                push_f32(mut out, width)
+                out.push_str("\" height=\"")
+                push_f32(mut out, height)
+                out.push_str("\" fill=\"")
+                push_item_color(mut out, layout, i)
+                out.push_str("\"/>")
+            }
+            .Line { x0, y0, x1, y1, thickness } => {
+                out.push_str("<line x1=\"")
+                push_f32(mut out, pad + x0)
+                out.push_str("\" y1=\"")
+                push_f32(mut out, base - y0)
+                out.push_str("\" x2=\"")
+                push_f32(mut out, pad + x1)
+                out.push_str("\" y2=\"")
+                push_f32(mut out, base - y1)
+                out.push_str("\" stroke=\"")
+                push_item_color(mut out, layout, i)
+                out.push_str("\" stroke-width=\"")
+                push_f32(mut out, thickness)
+                out.push_str("\" stroke-linecap=\"round\"/>")
+            }
+        }
+    }
+    out.push_str("</svg>")
+}
+
+priv fn push_item_color(mut out: std.bytes.Bytes, layout: math.tex.MathBox, idx: u64) {
+    if idx < layout.item_colors.len() && layout.item_colors[idx] is .Some(c) {
+        if c.a < 255 {
+            out.push_str("rgba(")
+            out.push_u64(c.r.to_u64())
+            out.push_byte(',')
+            out.push_u64(c.g.to_u64())
+            out.push_byte(',')
+            out.push_u64(c.b.to_u64())
+            out.push_byte(',')
+            push_f32(mut out, c.a.to_f32() / 255.0)
+            out.push_byte(')')
+        } else {
+            out.push_str("rgb(")
+            out.push_u64(c.r.to_u64())
+            out.push_byte(',')
+            out.push_u64(c.g.to_u64())
+            out.push_byte(',')
+            out.push_u64(c.b.to_u64())
+            out.push_byte(')')
+        }
+        return
+    }
+    out.push_str("currentColor")
+}
