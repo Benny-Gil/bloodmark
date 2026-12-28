@@ -1,0 +1,26 @@
+arch "Bloodmark: native macOS Markdown editor"
+
+finder "macOS Finder" "open with · space" :actor @apple
+ql_ext "Quick Look" "Swift · .appex" @swift
+
+group core "Bloodmark · Blood workspace"
+  app "bm.app" "Metal UI · AppKit shim"
+  ql_lib "bm.quicklook" "HTML5 · inline SVG"
+  vault "bm.vault" "scan · search · poll"
+  doc "bm.doc" "Markdown · Obsidian"
+  diagram "bm.diagram" "Mermaid · code · math"
+
+group disk "Local disk" :vendor
+  notes "Vault notes" ".md · .markdown" :store @markdown
+  prefs "Settings" "prefs.txt" :store
+
+finder => app "open"
+finder -> ql_ext "preview"
+ql_ext -> ql_lib "staticlib"
+app => vault "load / save"
+app => doc "parse"
+app => diagram "layout"
+ql_lib -> doc "parse"
+ql_lib -> diagram "svg"
+vault => notes "atomic save / poll"
+app --> prefs "read / write"
