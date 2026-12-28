@@ -114,6 +114,10 @@ blood test
 - **Platform:** Bloodmark supports macOS on Apple Silicon only. There is no signed app or installer.
 - **Language:** a new Blood version can break the build, because Blood has no compatibility promise before 1.0. `workspace.blood` pins version 0.0.23.
 
+## Contributing
+
+Bug reports, documentation fixes, feature proposals, and pull requests (including cross-platform work such as Linux support) are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, the verification gate, and the pull request format.
+
 ## License
 
 Bloodmark has the [MIT License](LICENSE).
