@@ -20,6 +20,7 @@ A native macOS editor with a live preview for Obsidian and GitHub Flavored Markd
 - **Vault and quick switcher:** a folder tree, a fuzzy note search and new notes. Bloodmark reads `.md` and `.markdown` files and respects `.gitignore`.
 - **Safe files:** atomic saves and live reload after an external edit. Bloodmark shows a warning before a save can replace the text of another program.
 - **Themes:** dark and light.
+- **Finder:** open a note or a folder with **Open With → Bloodmark**, a drop on the app icon, or `open -a Bloodmark <path>`. A selection of many files opens the last one.
 - **macOS Quick Look:** press `Space` on `.md` or `.markdown` files in Finder, Spotlight or Desktop to preview GFM, Obsidian syntax, callouts, properties, syntax highlighting, math and Mermaid diagrams as inline SVG (no network requests).
 
 ## Requirements

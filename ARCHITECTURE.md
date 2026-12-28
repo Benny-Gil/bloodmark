@@ -232,6 +232,7 @@ pub fn render_html_cabi(markdown: [u8], title: [u8], truncated_from_bytes: u64, 
 | `main.blood` | Reads the arguments, opens the vault and runs `ui.app.Runner` |
 | `state.blood` | `Shell` (the state), `Msg`, and `on`, the only function that changes the state |
 | `desk.blood` | The `Desk` service: the text clipboard and web links |
+| `open_docs.blood`, `native/` | The `OpenDocs` service: the files and folders that Finder sends |
 | `editor.blood`, `editor_view.blood` | The editor model, and its drawing and input |
 | `shell.blood` | The toolbar, the sidebar, the status line and the dialogs |
 | `prepared.blood` | Diagrams, code colors, formulas, links and embeds that stay between frames |
@@ -244,12 +245,13 @@ The data flow is: `bm.vault.load_note`, then `bm.doc.parse`, then `Prepared.gath
 
 The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `ui.app.Runner`. It does not use `v.editor`, for the reason in the `ui` section below. The app draws the caret and the selection on a monospace cell grid.
 
-`package.blood` declares `ffi: Ffi {}`, because `Desk.Live` calls the macOS text clipboard through `ui.WindowHost`. `Desk.open_url` accepts only `http`, `https` and `mailto` links. It rejects a link that has a space or a control character.
+`Desk.Live` calls the macOS text clipboard through `ui.WindowHost`. `Desk.open_url` accepts only `http`, `https` and `mailto` links. It rejects a link that has a space or a control character.
 
 ### Files
 
 - **New notes and folders:** The sidebar pins bordered, icon-bearing `Note` (`bm.vault.create_note`) and `Folder` (`bm.vault.create_folder`, `Cmd+Shift+N`) action buttons above a horizontal separator and the scrollable tree (with compact toolbar `doc.badge.plus` / `folder.badge.plus` icon buttons appearing whenever the sidebar is collapsed, and clicking them without an open vault opens the Open Folder modal). Folder rows expose a `+` button to create a note directly in that folder. The status line shows the `BadNotePath` reason, and the input field stays open.
 - **Switching folders:** The toolbar folder button (`Cmd+Shift+O`) opens a modal accepting a folder path (`~` supported) or launching the native macOS folder picker (`Desk.pick_folder` via `osascript`). Dirty clean edits flush before switching; unresolved conflicts block switching.
+- **Finder and `open -a`:** `pkg/ui` has no open-file method on its `NSApplication` delegate, so AppKit refuses each document with an alert. `native/open_documents.m` replaces the AppKit handler for `kAEOpenDocuments` and keeps the last path. After each turn, `main.blood` takes the path and sends `Msg.OpenPath`. A note in the open vault opens there. Any other note opens with its folder as the vault, and a folder becomes the vault. The rules of "Switching folders" apply. A path that Bloodmark cannot read leaves the open note as it is. Linux and Windows link `native/open_documents_stub.c`.
 - **Saves & autosave:** Dirty edits schedule a 700ms debounced autosave (`Cmds.after`) keyed by `edit_seq`. Switching notes, creating a note, switching folders, or closing the window flushes pending clean edits immediately. Manual save uses `Cmd+S` (no Save button in the toolbar). Both autosave and manual `Cmd+S` check `poll_changed` and compare the disk against `note.saved`, pausing autosave on external conflicts without overwriting and calling `mark_saved` directly after `save_note`.
 - **Embeds:** `Prepared` calls `load_embed` with `MAX_EMBED_DEPTH`. It keeps one result for each chain and target, because the same target can be a cycle in one place only. Each result without a note shows a card.
 - **Embed limit:** One page loads a maximum of 64 embedded notes. The others show a card.
