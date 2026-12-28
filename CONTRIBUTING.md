@@ -121,14 +121,13 @@ Check the relevant `--mode edit|split|preview` and `--theme dark|light` combinat
 - Keep pull requests small and focused on one logical change.
 - **Title format:** use a conventional commit prefix in plain English, lowercase after the colon — for example `feat(doc): ...`, `fix(vault): ...`, or `docs: ...`.
 - **Tone:** direct, plain words, concrete numbers, explicit limits, no marketing fluff.
-- **Body format:** GitHub pre-populates [`.github/pull_request_template.md`](.github/pull_request_template.md) with:
-  1. `## ELI5` — 2–4 plain-English sentences explaining what used to happen and what happens now.
-  2. `## Summary` — a one-sentence overview (`Closes #<issue>` when applicable), followed by:
-     - an **Old vs New table** (`| Old behaviour | New behaviour |`)
-     - **bold-lead bullet points** explaining key choices, invariants, security/sandbox boundaries, and explicit limits
-     - a **Before / After evidence table** (`| Before | After |`) with screenshots for UI changes or concrete command/behavior comparisons
-     - a **Lines changed table** (`| Area | Lines added | Lines removed |`) separating production code from tests and reporting the new test case count
-  3. `## Tests` — exact test files and case counts, exact verification commands and outputs, and an explicit `**Not proven yet:**` line naming anything only verifiable interactively after merge or install.
+- **Body format:** GitHub pre-populates [`.github/pull_request_template.md`](.github/pull_request_template.md) with a single `## Summary` section containing:
+  1. One plain-English sentence explaining what the PR changes.
+  2. An `| Old behaviour | New behaviour |` table.
+  3. Short **bold-lead invariant/limit bullets** explaining key choices, boundaries, and explicit limits.
+  4. An optional compact settings/flags or screenshots table when relevant.
+  5. A 2-column `| Area | Lines added |` table with a `Tests — N cases across M files` row and `**Total**`.
+  6. A brief closing note for issue refs (`Closes #...`), exact verification counts, and anything not proven live yet.
 - **Review and merge:** open the pull request ready for review. A maintainer reviews and merges all pull requests.
 
 ## Code and privacy hygiene
