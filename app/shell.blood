@@ -22,6 +22,8 @@ pub fn is_disabled_control(s: Shell, id: ui.Id) -> bool {
     let fc = status_id.child("font_ctrl")
     if id == fc.child("minus") { return s.font_size <= MIN_FONT_SIZE }
     if id == fc.child("plus") { return s.font_size >= MAX_FONT_SIZE }
+    let bar = find_bar_id()
+    if id == bar.child("prev") || id == bar.child("next") { return !(s.find is .Some(f) && !f.hits.is_empty()) }
     let uc = status_id.child("ui_ctrl")
     if id == uc.child("minus") { return s.ui_scale_pct <= MIN_UI_SCALE_PCT }
     if id == uc.child("plus") { return s.ui_scale_pct >= MAX_UI_SCALE_PCT }
@@ -60,7 +62,7 @@ pub fn desired_cursor(s: Shell, w: ui.Scene<Msg>) -> ui.PointerCursor {
     if hid.is_none() { return .Default }
     if (s.mode is .Split && hid == split_divider_id()) || (s.sidebar && hid == sidebar_divider_id()) { return .ResizeEW }
     if hid == editor_id() { return if !(s.mode is .Preview) && s.editor_text_hovered { .Text } else { .Default } }
-    if hid == new_field_id() { return .Text }
+    if hid == new_field_id() || hid == find_field_id() { return .Text }
     if is_disabled_control(s, hid) { return .Default }
     .Pointer
 }
@@ -107,9 +109,10 @@ pub fn draw(s: Shell, mut v: ui.View<Msg>) {
     let panes_x = side + side_div
     let main_w = if width > panes_x { width - panes_x } else { 1.0 }
     let raw_pane_h = height - tb_h - st_h - banner
-    let pane_h = if raw_pane_h > 40.0 { raw_pane_h } else { 40.0 }
+    let least = 40.0 + find_height(s)
+    let pane_h = if raw_pane_h > least { raw_pane_h } else { least }
     v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(k.bg) }) }) { mut v =>
-        shortcuts(mut v)
+        shortcuts(s, mut v)
         v.col("body", ui.Box { h: .Fill }) { mut v =>
             draw_toolbar(s, mut v, k, width, tb_h)
             let lower_h = if height > tb_h { height - tb_h } else { 40.0 }
@@ -122,7 +125,12 @@ pub fn draw(s: Shell, mut v: ui.View<Msg>) {
                     if banner > 0.0 { draw_banner(s, mut v, k, banner) }
                     v.row("panes", ui.Box { h: .Fixed(pane_h) }) { mut v =>
                         let (ed_w, pr_w) = if s.mode is .Split { split_widths(s, main_w) } else { (main_w, main_w) }
-                        if !(s.mode is .Preview) { draw_editor(s, mut v, k, ed_w, pane_h) }
+                        if !(s.mode is .Preview) {
+                            v.col("source", ui.Box { w: .Fixed(ed_w), h: .Fixed(pane_h) }) { mut v =>
+                                if s.find is .Some(f) { draw_find_bar(s, mut v, f, k, ed_w) }
+                                draw_editor(s, mut v, k, ed_w, pane_h - find_height(s))
+                            }
+                        }
                         if s.mode is .Split { draw_split_divider(s, mut v, k, panes_x, main_w, pane_h) }
                         if !(s.mode is .Edit) { draw_preview(s, mut v, k, pr_w) }
                     }
@@ -214,7 +222,11 @@ priv fn sidebar_divider_reply(move ev: ui.InputEvent, win_w: f32, active: bool, 
     }
 }
 
-priv fn shortcuts(mut v: ui.View<Msg>) {
+priv fn shortcuts(s: Shell, mut v: ui.View<Msg>) {
+    if s.find is .Some(_) { v.key(.Escape, ui.Mods {}, .CloseFind) }
+    v.key(.Char { ch: 'f' }, CMD, .OpenFind)
+    v.key(.Char { ch: 'g' }, CMD, .FindStep { forward: true, click: false })
+    v.key(.Char { ch: 'g' }, CMD_SHIFT, .FindStep { forward: false, click: false })
     v.key(.Char { ch: '1' }, CMD, .SetMode(.Edit))
     v.key(.Char { ch: '2' }, CMD, .SetMode(.Split))
     v.key(.Char { ch: '3' }, CMD, .SetMode(.Preview))
@@ -521,6 +533,12 @@ pub fn hover_hint(s: Shell, hovered: ui.Id) -> str {
     if hovered == modes.child("split") { return "Split mode (⌘2)" }
     if hovered == modes.child("preview") { return "Preview mode (⌘3)" }
     if hovered == tb.child("theme") { return if s.dark { "Switch to light theme" } else { "Switch to dark theme" } }
+    let find = find_bar_id()
+    if hovered == find_field_id() { return "Next match (⏎) · Previous match (⇧⏎) · Close (esc)" }
+    if hovered == find.child("case") { return if s.find is .Some(f) && f.exact { "Ignore case" } else { "Match case" } }
+    if hovered == find.child("prev") { return if is_disabled_control(s, hovered) { "" } else { "Previous match (⇧⌘G)" } }
+    if hovered == find.child("next") { return if is_disabled_control(s, hovered) { "" } else { "Next match (⌘G)" } }
+    if hovered == find.child("close") { return "Close Find (esc)" }
     let sb_act = ui.key("root").child("body").child("lower").child("sidebar").child("new").child("actions")
     if hovered == sb_act.child("start") { return "New note (⌘N)" }
     if hovered == sb_act.child("new_folder") { return "New folder (⇧⌘N)" }

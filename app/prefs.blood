@@ -1,0 +1,135 @@
+/// The window settings that stay between launches: one `key=value` line for each setting.
+/// A missing or bad line gives `.None`, so a damaged file never stops the program.
+namespace bm.app
+
+pub const PREFS_DELAY_MS: i64 = 500
+pub const MAX_PREFS_BYTES: u64 = 65_536
+
+@derive(Eq, Show)
+pub struct Prefs {
+    pub dark: Option<bool> = .None
+    pub font_size: Option<u64> = .None
+    pub ui_scale_pct: Option<u64> = .None
+    pub mode: Option<Mode> = .None
+    pub sidebar: Option<bool> = .None
+    pub sidebar_w: Option<f32> = .None
+    pub split_ratio: Option<f32> = .None
+    /// An absolute path.
+    pub vault: Option<str> = .None
+    /// Relative to `vault`.
+    pub note: Option<str> = .None
+}
+
+/// Where the settings file is. An empty variable counts as a missing one.
+pub fn prefs_path(mac: bool, home: Option<str>, xdg: Option<str>) -> Option<str> {
+    if !mac && xdg is .Some(dir) && dir.starts_with("/") { return .Some(std.path.join(dir, "bloodmark/prefs.txt")) }
+    let .Some(h) = home else { return .None }
+    if !h.starts_with("/") { return .None }
+    .Some(std.path.join(h, if mac { "Library/Application Support/Bloodmark/prefs.txt" } else { ".config/bloodmark/prefs.txt" }))
+}
+
+pub fn Prefs.parse(text: str) -> Prefs {
+    let p = Prefs {}
+    for raw in text.split("\n") {
+        let line: view str = if raw.ends_with("\r") { raw[..raw.len() - 1] } else { raw[..] }
+        let .Some(eq) = (try line.find("=")).ok() else { continue }
+        let value = line[eq + 1..].clone()
+        match line[..eq].trim() {
+            "theme" => p.dark = match value { "dark" => .Some(true), "light" => .Some(false), _ => .None }
+            "font_size" => p.font_size = parse_whole(value).map({ move n => clamp_font_size(n) })
+            "ui_scale_pct" => p.ui_scale_pct = parse_whole(value).map({ move n => clamp_ui_scale(n) })
+            "mode" => p.mode = match value { "edit" => .Some(.Edit), "split" => .Some(.Split), "preview" => .Some(.Preview), _ => .None }
+            "sidebar" => p.sidebar = match value { "open" => .Some(true), "closed" => .Some(false), _ => .None }
+            "sidebar_w" => p.sidebar_w = parse_real(value).map({ move n => clamp_sidebar_base(n) })
+            "split_ratio" => p.split_ratio = parse_real(value).map({ move n => clamp_ratio(n) })
+            "last_vault" => p.vault = if value.starts_with("/") { .Some(value) } else { .None }
+            "last_note" => p.note = if bm.vault.is_note_path(value) { .Some(value) } else { .None }
+            _ => {}
+        }
+    }
+    p
+}
+
+pub fn Prefs.to_text(p: Prefs) -> str {
+    let out = ""
+    if p.dark is .Some(on) { put_line(mut out, "theme", if on { "dark" } else { "light" }) }
+    if p.font_size is .Some(n) { put_line(mut out, "font_size", "$n") }
+    if p.ui_scale_pct is .Some(n) { put_line(mut out, "ui_scale_pct", "$n") }
+    if p.mode is .Some(m) { put_line(mut out, "mode", match m { .Edit => "edit", .Split => "split", .Preview => "preview" }) }
+    if p.sidebar is .Some(on) { put_line(mut out, "sidebar", if on { "open" } else { "closed" }) }
+    if p.sidebar_w is .Some(w) { put_line(mut out, "sidebar_w", "$w") }
+    if p.split_ratio is .Some(r) { put_line(mut out, "split_ratio", "$r") }
+    if p.vault is .Some(path) { put_line(mut out, "last_vault", path) }
+    if p.note is .Some(rel) { put_line(mut out, "last_note", rel) }
+    out
+}
+
+/// A path can contain a line break. That value cannot be on one line, so the file omits it.
+priv fn put_line(mut out: str, key: str, value: str) {
+    if value.contains("\n") || value.contains("\r") { return }
+    out.push("$key=$value\n")
+}
+
+priv fn parse_whole(text: str) -> Option<u64> { let n: Option<u64> = try std.num.parse_u64(text.trim()); n }
+
+priv fn parse_real(text: str) -> Option<f32> {
+    let n: Option<f32> = try std.num.parse_f32(text.trim())
+    if n is .Some(x) && std.f32.is_finite(x) { n } else { .None }
+}
+
+/// Copies each setting that differs between `old` and `new`. The other settings keep the
+/// value of the file, so a command line flag for one launch does not replace them.
+pub fn Prefs.merge(mut p: Prefs, old: Prefs, new: Prefs) {
+    if new.dark != old.dark { p.dark = new.dark }
+    if new.font_size != old.font_size { p.font_size = new.font_size }
+    if new.ui_scale_pct != old.ui_scale_pct { p.ui_scale_pct = new.ui_scale_pct }
+    if new.mode != old.mode { p.mode = new.mode }
+    if new.sidebar != old.sidebar { p.sidebar = new.sidebar }
+    if new.sidebar_w != old.sidebar_w { p.sidebar_w = new.sidebar_w }
+    if new.split_ratio != old.split_ratio { p.split_ratio = new.split_ratio }
+    // A note path has no meaning without its folder.
+    if new.vault != old.vault || new.note != old.note {
+        p.vault = new.vault.clone()
+        p.note = new.note.clone()
+    }
+}
+
+/// The settings of the window now. Without a vault, the last known one stays.
+pub fn Shell.prefs(s: Shell) -> Prefs {
+    let open = s.has_vault()
+    Prefs {
+        dark: .Some(s.dark)
+        font_size: .Some(s.font_size)
+        ui_scale_pct: .Some(s.ui_scale_pct)
+        mode: .Some(s.mode)
+        sidebar: .Some(s.sidebar)
+        sidebar_w: .Some(s.sidebar_w)
+        split_ratio: .Some(s.split_ratio)
+        vault: if open { .Some(s.vault.root.clone()) } else { s.prefs_saved.vault.clone() }
+        note: if !open { s.prefs_saved.note.clone() } else if s.note.rel.is_empty() { .None } else { .Some(s.note.rel.clone()) }
+    }
+}
+
+/// Starts the timer again after each change, so a divider drag writes one time.
+fn Shell.watch_prefs(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    let now = s.prefs()
+    if now == s.prefs_seen { return }
+    s.prefs_seen = move now
+    s.prefs_seq += 1
+    cmds.after(std.time.millis(PREFS_DELAY_MS), .SavePrefs(s.prefs_seq))
+}
+
+/// Writes the changed settings. It reads the file again first, because a second window can
+/// change it. After a failure the next change tries again.
+fn Shell.flush_prefs(mut s: Shell) needs { std.sys.Fs, Desk } {
+    let now = s.prefs()
+    if now == s.prefs_saved { return }
+    let disk = Prefs.parse(Desk.read_prefs() ?? "")
+    disk.merge(s.prefs_saved, now)
+    if disk.vault is .Some(root) {
+        // The window can have a path that is relative to the folder of this launch.
+        let full: Option<str> = try std.sys.Fs.resolve(root)
+        disk.vault = full
+    }
+    if Desk.write_prefs(disk.to_text()) { s.prefs_saved = move now }
+}

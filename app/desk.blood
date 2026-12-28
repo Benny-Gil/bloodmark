@@ -7,10 +7,14 @@ pub service Desk {
     fn open_url(url: str) -> bool
     fn pick_folder() -> Option<str>
     fn home_dir() -> Option<str>
+    /// The text of the settings file.
+    fn read_prefs() -> Option<str>
+    fn write_prefs(text: str) -> bool
 }
 
-/// `host` is the handle of the open window.
-pub layer Desk.Live(host: u64): Desk needs { ui.WindowHost, std.sys.Process, std.sys.Env } {
+/// `host` is the handle of the open window. Without `keep`, the settings file of the user stays
+/// unread and unchanged.
+pub layer Desk.Live(host: u64, keep: bool): Desk needs { ui.WindowHost, std.sys.Process, std.sys.Env, std.sys.Fs } {
     fn read_clipboard() -> Option<str> { ui.engine.host_clipboard_read(host) }
 
     fn write_clipboard(text: str) -> bool { ui.engine.host_clipboard_write(host, text) }
@@ -41,6 +45,29 @@ pub layer Desk.Live(host: u64): Desk needs { ui.WindowHost, std.sys.Process, std
     }
 
     fn home_dir() -> Option<str> { std.sys.Env.var("HOME") }
+
+    fn read_prefs() -> Option<str> {
+        if !keep { return .None }
+        let path = live_prefs_path()?
+        let data: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, MAX_PREFS_BYTES)
+        let .Some(bytes) = data else { return .None }
+        let text: Option<str> = try bytes.to_str()
+        text
+    }
+
+    fn write_prefs(text: str) -> bool {
+        if !keep { return true }
+        let .Some(path) = live_prefs_path() else { return false }
+        let done: Option<()> = try {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.Fs.write_atomic(path, text)?
+        }
+        done.is_some()
+    }
+}
+
+priv fn live_prefs_path() -> Option<str> needs { std.sys.Env } {
+    prefs_path(std.os.macos(), std.sys.Env.var("HOME"), std.sys.Env.var("XDG_CONFIG_HOME"))
 }
 
 pub fn is_web_url(url: str) -> bool {

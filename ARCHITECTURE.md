@@ -231,7 +231,10 @@ pub fn render_html_cabi(markdown: [u8], title: [u8], truncated_from_bytes: u64, 
 |---|---|
 | `main.blood` | Reads the arguments, opens the vault and runs `ui.app.Runner` |
 | `state.blood` | `Shell` (the state), `Msg`, and `on`, the only function that changes the state |
-| `desk.blood` | The `Desk` service: the text clipboard and web links |
+| `desk.blood` | The `Desk` service: the text clipboard, web links and the settings file |
+| `prefs.blood` | `Prefs`: the settings that stay between launches |
+| `find.blood` | Find in the open note: the search and the bar |
+| `sync.blood` | `settle`, the step after each frame: reveal a match, follow a heading and align the panes |
 | `open_docs.blood`, `native/` | The `OpenDocs` service: the files and folders that Finder sends |
 | `editor.blood`, `editor_view.blood` | The editor model, and its drawing and input |
 | `shell.blood` | The toolbar, the sidebar, the status line and the dialogs |
@@ -246,6 +249,30 @@ The data flow is: `bm.vault.load_note`, then `bm.doc.parse`, then `Prepared.gath
 The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `ui.app.Runner`. It does not use `v.editor`, for the reason in the `ui` section below. The app draws the caret and the selection on a monospace cell grid.
 
 `Desk.Live` calls the macOS text clipboard through `ui.WindowHost`. `Desk.open_url` accepts only `http`, `https` and `mailto` links. It rejects a link that has a space or a control character.
+
+### Find
+
+- `Shell.find` holds the query and the matches. `reparse` searches again after each change of the text, so an offset never points into old text.
+- The active match is also the editor selection. `Esc` closes the bar and keeps this selection. When the caret is not on the active match, the next step continues from the caret.
+- Preview mode has no editor. `Cmd+F` changes it to Split mode, and a change to Preview mode closes Find.
+- An ASCII query ignores ASCII case. Other queries use Unicode simple case folding.
+
+### Scroll sync
+
+- `main` calls `settle` after each turn, because only then the scene has the positions of the last frame. The test rig calls it too.
+- `ScrollMap` joins the first row of each block with the top of the same block in the preview. Between two blocks the position is proportional. The last screen of the editor closes the remaining distance, so both panes reach their ends together.
+- `Shell.aligned` holds both offsets after the last alignment. The pane that differs from it is the pane that the user moved. `settle` stores its own moves there, so they do not come back as input.
+- When a layout change shortens the preview, `ui` moves its offset. `settle` does not read that as a scroll of the user.
+- Edit mode and Preview mode do not move the hidden pane. Split mode then follows the pane that moved.
+- Only `draw` can measure text with the real font. The editor keeps its number of columns as the width of an empty node, and `drawn_grid` reads it.
+
+### Settings
+
+- The file has one `key=value` line for each setting: `theme`, `font_size`, `ui_scale_pct`, `mode`, `sidebar`, `sidebar_w`, `split_ratio`, `last_vault` and `last_note`. The path is `~/Library/Application Support/Bloodmark/prefs.txt`, or `$XDG_CONFIG_HOME/bloodmark/prefs.txt` (default `~/.config`) on other systems.
+- The order is: flag, saved setting, default. A bad line, a missing file or a missing vault gives the default without an error.
+- `on` starts a 500ms timer after a change, and a quit writes at once. The write is atomic. It reads the file again and replaces only the settings that changed in this window, so a flag for one launch does not go to the file.
+- A path from Finder arrives after the first frame, so it replaces the saved vault and note on a cold launch. On each open, the new vault and note become the saved ones.
+- `Desk.read_prefs` and `Desk.write_prefs` are the only access. `--headless-render` turns both off, and the tests use a memory disk.
 
 ### Files
 
@@ -268,13 +295,14 @@ The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `
 
 | Argument | Meaning |
 |---|---|
-| `[path]` | A vault folder or one note. The default is `samples` |
+| `[path]` | A vault folder or one note. The default is the last vault, then `samples` |
 | `--mode edit\|split\|preview` | The first view. The default is `split` |
 | `--theme dark\|light` | The first theme. The default is `dark` |
 | `--font-size <pt>` | Initial font size (`11..=28`, default `15`) |
 | `--ui-scale <pct>` | Initial interface scale (`80..=150`, default `100`) |
 | `--split <pct>` | Initial split ratio percent (`20..=80`, default `50`) |
 | `--sidebar-width <pt>` | Initial sidebar width in base points (`160..=420`, default `240`) |
+| `--find <text>` | Opens Find with this text |
 | `--headless-render <png>` | Renders to a file without a window. The `ui` host reads this flag |
 | `--frames <n>` | The number of frames for `--headless-render` |
 
@@ -308,5 +336,7 @@ The app owns a `ui.doc.Document` and puts `v.on_input` on the container inside `
 - To edit text, keep a `ui.doc.Document` in the state, draw it, and put `v.on_input` on the container. `bm.app` uses this method.
 - An alternative is `ui.app.Runner`: take the window slot with `take_slot`, call `edit_document` on `slot.session.scene`, and give the slot back with `restore_slot`. No test covers this method.
 - An editor pane must be mounted for the window that draws it. The first window of `ui.app.run` and `ui.Scene.open` has the number 1. A wrong number draws nothing and gives no error.
+- `v.paint_rect` and `v.paint_text` draw nothing after the first child of the group. Declare children last.
+- `Scene.rect_of` searches all nodes. For many blocks, read `slab.shown` in one pass.
 - `v.canvas` draws a maximum of 256 strokes and 128 triangles. Use `v.tris` for a large Mermaid scene.
 - `math.tex` contains no font. The current layout uses `FallbackMetrics`. For exact glyphs, load an OpenType MATH font and call `typeset_font`.

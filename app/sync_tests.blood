@@ -1,0 +1,167 @@
+/// The two panes of Split mode stay at the same place, and neither pane moves the other twice.
+namespace bm.app
+
+priv fn sample_map() -> ScrollMap {
+    ScrollMap {
+        anchors: [Anchor { editor: 0.0, preview: 0.0 }, Anchor { editor: 100.0, preview: 900.0 }, Anchor { editor: 1000.0, preview: 1000.0 }, Anchor { editor: 2000.0, preview: 3000.0 }]
+        editor_most: 1700.0
+        editor_view: 500.0
+        preview_most: 2400.0
+    }
+}
+
+test "the scroll map meets its anchors and both ends, never goes back, and has an inverse" {
+    let m = sample_map()
+    assert m.to_preview(0.0) == 0.0 && m.to_preview(100.0) == 900.0 && m.to_preview(550.0) == 950.0
+    assert m.to_preview(1700.0) == 2400.0
+    let last: f32 = 0.0
+    for i in 0..171 {
+        let y = i.to_f32() * 10.0
+        let p = m.to_preview(y)
+        assert p >= last && p <= 2400.0
+        last = p
+        let back = m.to_preview(m.to_editor(p))
+        assert back - p < 0.5 && p - back < 0.5
+    }
+    // Without blocks, the position is proportional.
+    let plain = ScrollMap { anchors: [], editor_most: 100.0, editor_view: 0.0, preview_most: 300.0 }
+    assert plain.to_preview(50.0) == 150.0
+    // An editor without a scroll range does not move.
+    let short = ScrollMap { anchors: [], editor_most: 0.0, editor_view: 500.0, preview_most: 300.0 }
+    assert short.to_preview(0.0) == 0.0 && short.to_editor(200.0) == 0.0
+}
+
+test "a difference between the panes goes away without a jump" {
+    let m = sample_map()
+    let was = Aligned { editor: 400.0, preview: m.to_preview(400.0) + 300.0 }
+    let small = m.preview_after(.Some(was), 402.0) - was.preview
+    assert small < 5.0 && small > -5.0
+    assert m.preview_after(.Some(was), 900.0) == m.to_preview(900.0)
+    assert m.preview_after(.Some(was), 0.0) == 0.0 && m.preview_after(.Some(was), 1700.0) == 2400.0
+    let back = Aligned { editor: 700.0, preview: 950.0 }
+    let small = m.editor_after(.Some(back), 951.0) - 700.0
+    assert small < 15.0 && small > -15.0
+    assert m.editor_after(.Some(back), 0.0) == 0.0 && m.editor_after(.Some(back), 2400.0) == 1700.0
+}
+
+/// Sections with a different height in each pane: a long wrapped line is one source line, and
+/// a code block has a frame.
+priv fn long_note() -> str {
+    let out = ""
+    for i in 0..60 { out.push("## Section $i\n\nSome text for the section.\n\n```\none\ntwo\nthree\n```\n\n") }
+    out
+}
+
+priv fn wheel(mut r: Rig, id: ui.Id, dy: f32) needs { std.sys.Fs } {
+    let .Some(at) = r.w.rect_of(id) else { assert false; return }
+    r.input(.Move { x: at.x + at.w / 2.0, y: at.y + 200.0 })
+    r.input(.Wheel { x: at.x + at.w / 2.0, y: at.y + 200.0, dy, precise: true })
+}
+
+priv fn preview_at(r: Rig) -> f32 { r.w.scroll_of(preview_id(r.s)) }
+
+/// The distance between the top of the preview and the block at the top row of the editor.
+priv fn gap_at_top(r: Rig) -> f32 {
+    let e: view Editor = r.s.note.editor
+    let top = e.rows[(e.scroll / LINE_H).to_u64()].start
+    let ix: u64 = 0
+    while ix + 1 < r.s.doc.blocks.len() && r.s.doc.blocks[ix + 1].span.start <= top { ix += 1 }
+    if r.w.rect_of(preview_id(r.s)) is .Some(area) && r.w.rect_of(block(r.s, ix)) is .Some(b) { area.y - b.y } else { 100_000.0 }
+}
+
+test "the preview follows the editor, and the editor follows the preview" {
+    provide { std.sys.MemFs } {
+        let r = open_rig(long_note())?
+        assert r.s.note.editor.scroll == 0.0 && preview_at(r) == 0.0
+        wheel(mut r, editor_id(), 2000.0)
+        assert r.s.note.editor.scroll == 2000.0 && preview_at(r) > 500.0
+        let gap = gap_at_top(r)
+        assert gap > -40.0 && gap < 140.0
+
+        let led = r.s.note.editor.scroll
+        wheel(mut r, preview_id(r.s), 900.0)
+        assert r.s.note.editor.scroll > led + 100.0
+        let gap = gap_at_top(r)
+        assert gap > -40.0 && gap < 140.0
+
+        // Both panes reach their ends together.
+        wheel(mut r, editor_id(), 90_000.0)
+        assert r.w.scroll_range_for(preview_id(r.s).bits) is .Some(range) && range.most - preview_at(r) < 1.0
+        wheel(mut r, preview_id(r.s), -90_000.0)
+        assert r.s.note.editor.scroll == 0.0 && preview_at(r) == 0.0
+    }
+}
+
+test "one scroll gives one move, without an echo" {
+    provide { std.sys.MemFs } {
+        let r = open_rig(long_note())?
+        for dy in [130.0f32, 777.0, -345.0] {
+            wheel(mut r, editor_id(), dy)
+            let (e, p) = (r.s.note.editor.scroll, preview_at(r))
+            for _ in 0..5 {
+                assert !settle(mut r.w, mut r.s)
+                r.frame()
+            }
+            assert r.s.note.editor.scroll == e && preview_at(r) == p
+        }
+        for dy in [130.0f32, 777.0, -345.0] {
+            let before = preview_at(r)
+            wheel(mut r, preview_id(r.s), dy)
+            // The preview goes exactly where the user moved it.
+            let moved = preview_at(r) - before - dy
+            assert moved < 0.6 && moved > -0.6
+            let (e, p) = (r.s.note.editor.scroll, preview_at(r))
+            for _ in 0..5 { r.frame() }
+            assert r.s.note.editor.scroll == e && preview_at(r) == p
+        }
+    }
+}
+
+test "Edit and Preview modes scroll alone, and Split mode then follows the pane that moved" {
+    provide { std.sys.MemFs } {
+        let r = open_rig(long_note())?
+        r.cmd('1')
+        wheel(mut r, editor_id(), 1500.0)
+        assert r.s.note.editor.scroll == 1500.0
+        r.cmd('2')
+        assert r.s.note.editor.scroll == 1500.0 && preview_at(r) > 300.0
+
+        r.cmd('3')
+        let editor = r.s.note.editor.scroll
+        wheel(mut r, preview_id(r.s), 1200.0)
+        assert r.s.note.editor.scroll == editor
+        let read = preview_at(r)
+        r.cmd('2')
+        assert preview_at(r) == read && r.s.note.editor.scroll > editor + 100.0
+    }
+}
+
+test "the sync step uses the columns that the window draws" {
+    provide { std.sys.MemFs } {
+        let r = open_rig(long_note())?
+        for ratio in [0.2f32, 0.5, 0.8] {
+            r.s.split_ratio = ratio
+            r.frame()
+            let .Some(pane) = r.w.rect_of(editor_id()) else { assert false; return }
+            // `OutlineText` gives each monospace character 7.8 points.
+            let want = Grid.scaled(pane.w, pane.h, 7.8, LINE_H, GUTTER_W, TEXT_TOP, 16.0)
+            assert drawn_grid(r.w, r.s) is .Some(got) && got.cols == want.cols && got.height == want.height
+        }
+    }
+}
+
+test "typing does not move a preview that the user scrolled" {
+    provide { std.sys.MemFs } {
+        // The editor shows this text without a scroll, but the preview is long.
+        let text = ""
+        for i in 0..20 { text.push("# Heading $i\n") }
+        let r = open_rig(text)?
+        r.focus_editor()
+        assert r.s.note.editor.scroll == 0.0
+        wheel(mut r, preview_id(r.s), 150.0)
+        let read = preview_at(r)
+        assert read > 100.0
+        r.type_text("more")
+        assert preview_at(r) == read && r.s.note.editor.scroll == 0.0
+    }
+}

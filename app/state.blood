@@ -69,6 +69,13 @@ pub enum Msg {
     NameNew(str)
     CreateNew
     CancelNew
+    OpenFind
+    CloseFind
+    FindQuery(str)
+    /// A click takes the focus from the field, and a key does not.
+    FindStep { forward: bool, click: bool }
+    FindCase
+    SavePrefs(u64)
     OpenDirDialog
     CloseDirDialog
     EditDirPath(str)
@@ -163,6 +170,20 @@ pub struct Shell {
     pub viewport_w: f32 = 1280.0
     pub copied_code: Option<CopiedCode> = .None
     pub copy_seq: u64 = 0
+    pub find: Option<Find> = .None
+    /// `Cmd+F` offers this query again.
+    pub last_query: str = ""
+    /// The field must select its text after it gets the focus.
+    pub select_query: bool = false
+    /// The editor must show its caret after the next frame.
+    pub reveal: bool = false
+    /// The next frame has a new layout.
+    pub relaid: bool = false
+    pub aligned: Option<Aligned> = .None
+    /// The settings at the last write, and at the last change.
+    pub prefs_saved: Prefs = Prefs {}
+    pub prefs_seen: Prefs = Prefs {}
+    pub prefs_seq: u64 = 0
 }
 
 pub const COPY_FEEDBACK_MS: i64 = 1600
@@ -211,8 +232,10 @@ pub fn clamp_sidebar_base(w: f32) -> f32 {
     if w < MIN_SIDEBAR_W { MIN_SIDEBAR_W } else if w > MAX_SIDEBAR_W { MAX_SIDEBAR_W } else { w }
 }
 
+pub fn clamp_ratio(r: f32) -> f32 { if r < MIN_SPLIT_RATIO { MIN_SPLIT_RATIO } else if r > MAX_SPLIT_RATIO { MAX_SPLIT_RATIO } else { r } }
+
 pub fn clamp_split_ratio(ratio: f32, main_w: f32, ui_scale: f32) -> f32 {
-    let r = if ratio < MIN_SPLIT_RATIO { MIN_SPLIT_RATIO } else if ratio > MAX_SPLIT_RATIO { MAX_SPLIT_RATIO } else { ratio }
+    let r = clamp_ratio(ratio)
     if main_w <= SPLIT_DIVIDER_W + 2.0 { return DEFAULT_SPLIT_RATIO }
     let usable = main_w - SPLIT_DIVIDER_W
     let base_min = 180.0 * ui_scale
@@ -279,7 +302,7 @@ pub fn Shell.diagram_width(s: Shell) -> f32 {
     if q > cap { cap } else if q < min_w { min_w } else { q }
 }
 
-priv fn Shell.clear_resizing(mut s: Shell) {
+fn Shell.clear_resizing(mut s: Shell) {
     s.resizing_split = false
     s.split_hovered = false
     s.resizing_sidebar = false
@@ -334,13 +357,22 @@ pub fn Shell.show_doc(mut s: Shell, move doc: bm.doc.Doc) needs { std.sys.Fs } {
     s.prepare()
 }
 
-pub fn Shell.prepare(mut s: Shell) needs { std.sys.Fs } { s.ready.gather(s.doc, s.vault, s.note.rel, s.dark, s.diagram_width()) }
+pub fn Shell.prepare(mut s: Shell) needs { std.sys.Fs } {
+    s.relaid = true
+    s.ready.gather(s.doc, s.vault, s.note.rel, s.dark, s.diagram_width())
+}
 
 pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Desk } {
+    update(mut s, move msg, mut cmds)
+    s.watch_prefs(mut cmds)
+}
+
+priv fn update(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Desk } {
     match move msg {
         .SetMode(mode) => {
             s.clear_resizing()
             s.mode = mode
+            if mode is .Preview { s.close_find() }
             s.prepare()
             s.focus_editor(mut cmds)
         }
@@ -348,6 +380,7 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .CycleMode => {
             s.clear_resizing()
             s.mode = match s.mode { .Edit => .Split, .Split => .Preview, .Preview => .Edit }
+            if s.mode is .Preview { s.close_find() }
             s.prepare()
         }
         .ToggleTheme => {
@@ -567,6 +600,31 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             s.naming = .None
             s.naming_folder = false
         }
+        .OpenFind => s.open_find(mut cmds)
+        .CloseFind => {
+            s.close_find()
+            s.focus_editor(mut cmds)
+        }
+        .FindQuery(query) => {
+            let exact = s.find is .Some(f) && f.exact
+            s.seek(query, exact)
+        }
+        .FindStep { forward, click } => {
+            if s.find is .None { s.open_find(mut cmds) }
+            s.step_find(forward)
+            if click { cmds.focus(find_field_id()) }
+        }
+        .FindCase => {
+            if s.find is .Some(f) {
+                let query = f.query.clone()
+                let exact = !f.exact
+                s.seek(query, exact)
+            }
+            cmds.focus(find_field_id())
+        }
+        .SavePrefs(seq) => {
+            if seq == s.prefs_seq { s.flush_prefs() }
+        }
         .OpenDirDialog => {
             s.clear_resizing()
             s.open_dir = .Some(s.vault.root.clone())
@@ -592,15 +650,20 @@ pub fn on(mut s: Shell, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             s.clear_resizing()
             if s.note.dirty && s.can_autosave() { let _ = s.autosave_now() }
             s.flush_parked()
-            if s.unsaved() == 0 { cmds.quit() } else { s.closing = true }
+            if s.unsaved() == 0 { s.quit(mut cmds) } else { s.closing = true }
         }
         .CancelClose => s.closing = false
         .SaveAndQuit => {
             s.closing = false
-            if s.save_all() { cmds.quit() }
+            if s.save_all() { s.quit(mut cmds) }
         }
-        .DiscardAndQuit => cmds.quit()
+        .DiscardAndQuit => s.quit(mut cmds)
     }
+}
+
+priv fn Shell.quit(mut s: Shell, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Desk } {
+    s.flush_prefs()
+    cmds.quit()
 }
 
 priv fn Shell.begin_new(mut s: Shell, seed: str, is_folder: bool, mut cmds: ui.Cmds<Msg>) {
@@ -659,6 +722,7 @@ priv fn Shell.reparse(mut s: Shell) needs { std.sys.Fs } {
     s.words = words
     s.chars = chars
     s.show_doc(bm.doc.parse(text))
+    s.refresh_find()
 }
 
 /// Words are runs without white space. Characters are Unicode scalars without line breaks.
@@ -766,6 +830,7 @@ pub fn Shell.open(mut s: Shell, rel: str) -> bool needs { std.sys.Fs } {
             let old = std.mem.replace(mut s.note, move note)
             if old.dirty && !old.rel.is_empty() { s.parked.push(move old) }
             s.status = ""
+            s.aligned = .None
             s.sync_note()
             s.reparse()
             true
@@ -1115,6 +1180,7 @@ priv fn Shell.switch_vault(mut s: Shell, target: str) -> bool needs { std.sys.Fs
             s.copied_code = .None
             s.copy_seq += 1
             s.note = Note.new("", "")
+            s.aligned = .None
             s.status = ""
             if first is .Some(rel) {
                 let _ = s.open(rel)

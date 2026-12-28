@@ -1,0 +1,195 @@
+/// Find in the open note, through real key and pointer events.
+namespace bm.app
+
+priv fn spans(text: str, query: str, exact: bool) -> Vec<(u64, u64)> { [(h.start, h.end) for h in find_all(text, query, exact)] }
+priv fn label(r: Rig) -> str { if r.s.find is .Some(f) { f.label() } else { "closed" } }
+priv fn shift() -> ui.Mods { ui.Mods { shift: true } }
+
+test "the search ignores case, respects case, and never overlaps" {
+    assert spans("Foo foo FOO", "foo", false) == [(0, 3), (4, 7), (8, 11)]
+    assert spans("Foo foo FOO", "foo", true) == [(4, 7)]
+    assert spans("aaaaa", "aa", false) == [(0, 2), (2, 4)]
+    assert spans("a", "", false).is_empty() && spans("", "a", false).is_empty()
+    // `É` and `é` match, and the letter before them keeps its bytes.
+    assert spans("ÉTÉ été", "été", false) == [(0, 5), (6, 11)]
+    assert spans("ÉTÉ été", "été", true) == [(6, 11)]
+    assert spans("caf", "café", false).is_empty()
+    let hits = find_all("a b a b a", "a", false)
+    assert hit_from(hits, 0) == 0 && hit_from(hits, 1) == 1 && hit_from(hits, 9) == 3
+}
+
+test "Cmd+F finds, steps with wrap, and Esc returns to the match" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("one two\nTwo three two")?
+        r.focus_editor()
+        r.key(.Up, ui.Mods { cmd: true })
+        r.cmd('f')
+        assert r.shows(find_field_id()) && r.w.focused() == find_field_id()
+        r.type_text("two")
+        assert r.text() == "one two\nTwo three two"
+        assert label(r) == "1 of 3" && r.s.note.editor.selected() == "two" && r.s.note.editor.range().0 == 4
+        r.key(.Enter)
+        assert label(r) == "2 of 3" && r.s.note.editor.selected() == "Two"
+        r.key(.Char { ch: 'g' }, ui.Mods { cmd: true })
+        assert label(r) == "3 of 3"
+        r.key(.Enter)
+        assert label(r) == "1 of 3"
+        r.key(.Enter, shift())
+        assert label(r) == "3 of 3"
+        r.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true })
+        assert label(r) == "2 of 3" && r.w.focused() == find_field_id()
+        r.key(.Escape)
+        assert r.s.find is .None && !r.shows(find_field_id())
+        assert r.w.focused() == editor_id() && r.s.note.editor.selected() == "Two"
+        r.type_text("X")
+        assert r.text() == "one two\nX three two"
+        // The next search offers the last query, and Cmd+G opens the bar.
+        r.cmd('g')
+        assert r.s.find is .Some(f) && f.query == "two" && label(r) == "2 of 2"
+        // The offered query is selected, so typing replaces it.
+        r.type_text("o")
+        assert r.s.find is .Some(f) && f.query == "o"
+    }
+}
+
+test "a selection on one line fills the query" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("beta alpha\nalpha beta")?
+        r.focus_editor()
+        r.s.note.editor.select(5, 10)
+        r.cmd('f')
+        assert r.s.find is .Some(f) && f.query == "alpha" && label(r) == "1 of 2"
+        r.key(.Enter)
+        assert label(r) == "2 of 2" && r.s.note.editor.range().0 == 11
+        r.key(.Escape)
+        // A selection with a line break is not a query, so the last query stays.
+        r.s.note.editor.select(0, 14)
+        r.cmd('f')
+        assert r.s.find is .Some(f) && f.query == "alpha"
+        // A new selection in the editor replaces the query of an open bar.
+        r.focus_editor()
+        r.s.note.editor.select(0, 4)
+        r.cmd('f')
+        assert r.s.find is .Some(f) && f.query == "beta" && label(r) == "1 of 2"
+    }
+}
+
+test "the buttons step, toggle the case and close, with cursors and hints" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("ab AB ab")?
+        r.focus_editor()
+        r.key(.Up, ui.Mods { cmd: true })
+        r.cmd('f')
+        let bar = find_bar_id()
+        assert cursor_on(mut r, bar.child("next")) == .Default && hover_hint_now(mut r, bar.child("next")).is_empty()
+        r.type_text("ab")
+        assert label(r) == "1 of 3"
+        assert cursor_on(mut r, find_field_id()) == .Text
+        for name in ["case", "prev", "next", "close"] {
+            assert cursor_on(mut r, bar.child(name)) == .Pointer
+            assert !hover_hint_now(mut r, bar.child(name)).is_empty()
+        }
+        assert hover_hint_now(mut r, bar.child("next")) == "Next match (⌘G)"
+        assert r.click(bar.child("next")) && label(r) == "2 of 3" && r.w.focused() == find_field_id()
+        assert r.click(bar.child("prev")) && label(r) == "1 of 3"
+        assert r.click(bar.child("case")) && label(r) == "1 of 2"
+        r.key(.Enter)
+        assert label(r) == "2 of 2" && r.s.note.editor.range().0 == 6
+        assert r.click(bar.child("case")) && label(r) == "3 of 3"
+        r.type_text("zz")
+        assert label(r) == "No matches" && r.s.note.editor.selected().is_empty()
+        r.key(.Enter)
+        assert label(r) == "No matches"
+        assert r.click(bar.child("close")) && r.s.find is .None && r.w.focused() == editor_id()
+    }
+}
+
+test "an edit, undo, reload and another note update the matches" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("cat dog cat")?
+        r.focus_editor()
+        r.cmd('f')
+        r.type_text("cat")
+        assert label(r) == "1 of 2"
+        r.focus_editor()
+        r.type_text(" cat")
+        assert r.text() == "cat dog cat cat" && r.s.find is .Some(f) && f.hits.len() == 3
+        r.cmd('a')
+        r.key(.Backspace)
+        assert label(r) == "No matches"
+        r.cmd('z')
+        assert r.s.find is .Some(f) && f.hits.len() == 3 && f.hits[2].end == r.s.note.editor.text().len()
+        r.cmd('s')
+        write("/v/welcome.md", "cat")?
+        send(mut r, .Poll)
+        assert label(r) == "1 of 1"
+        send(mut r, .Open("other.md"))
+        assert r.s.note.rel == "other.md" && label(r) == "No matches"
+        // Esc also closes the bar while the editor has the focus.
+        assert r.w.focused() == editor_id()
+        r.key(.Escape)
+        assert r.s.find is .None
+    }
+}
+
+test "Find opens Split mode from Preview, and Preview mode closes it" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        r.cmd('3')
+        r.cmd('f')
+        assert r.s.mode == .Split && r.w.focused() == find_field_id()
+        r.cmd('3')
+        assert r.s.mode == .Preview && r.s.find is .None
+        r.cmd('1')
+        r.cmd('f')
+        assert r.s.mode == .Edit && r.s.find is .Some(_)
+    }
+}
+
+test "a step scrolls the editor and the preview to the match" {
+    provide { std.sys.MemFs } {
+        let text = ""
+        for i in 0..200 { text.push("Paragraph $i has words.\n\n") }
+        text.push("The needle is here.\n")
+        let r = open_rig(text)?
+        r.focus_editor()
+        r.key(.Up, ui.Mods { cmd: true })
+        assert r.s.note.editor.scroll == 0.0
+        r.cmd('f')
+        r.type_text("needle")
+        let e: view Editor = r.s.note.editor
+        let y = e.row_of(e.sel.caret).to_f32() * LINE_H - e.scroll
+        let .Some(pane) = r.w.rect_of(editor_id()) else { assert false; return }
+        assert y >= 0.0 && y < pane.h - LINE_H
+        assert r.w.rect_of(preview_id(r.s)) is .Some(area) && r.w.rect_of(block(r.s, 200)) is .Some(b) && b.y >= area.y && b.y + b.h <= area.y + area.h
+    }
+}
+
+test "the editor paints its text and a mark for each visible match" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("cat dog cat\ncat")?
+        r.focus_editor()
+        assert r.w.slab.v.decl.paint_texts.len() > 0
+        let plain = r.w.slab.v.decl.paints.len()
+        r.cmd('f')
+        r.type_text("cat")
+        // The selection replaces the band of the caret line, so only the matches add marks.
+        assert r.w.slab.v.decl.paint_texts.len() > 0 && r.w.slab.v.decl.paints.len() == plain + 3
+    }
+}
+
+test "the bar fits a narrow pane at each scale" {
+    provide { std.sys.MemFs } {
+        let r = open_rig("text")?
+        r.cmd('f')
+        r.type_text("t")
+        r.s.split_ratio = MIN_SPLIT_RATIO
+        for pct in [80u64, 100, 150] {
+            r.s.ui_scale_pct = pct
+            r.frame()
+            let .Some(pane) = r.w.rect_of(editor_id()) else { assert false; return }
+            assert r.w.rect_of(find_bar_id().child("close")) is .Some(c) && c.x + c.w <= pane.x + pane.w
+            assert r.w.rect_of(find_field_id()) is .Some(f) && f.w >= 30.0
+        }
+    }
+}
